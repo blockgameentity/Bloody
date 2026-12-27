@@ -14,7 +14,7 @@
 //!   `VICTORY_DROP_HEADROOM_MIB` (6144) free, or (when `VICTORY_DROP_HOST_AVAIL_MIB`
 //!   is non-zero) while the host's `MemAvailable` is below that threshold, so an
 //!   unpressed run keeps its cache.
-//!   `VICTORY_DROP_SKIPPED=1` (off) remembers what was kept and drops it when memory gets short (`skipped.rs`).
+//!   `VICTORY_DROP_SKIPPED` (on, `=0` = old) remembers what was kept and drops it when memory gets short (`skipped.rs`).
 //! * [`drop_file_later`]: [`drop_file`] of a file the caller is done with. `VICTORY_DROP_BATCH=1` (off) hands it,
 //!   and every [`drop_range_pressed`], to one `cache-drop` thread that merges and advises them (`batch.rs`).
 //! * [`start_writeback_range`]: initiates async writeback (`sync_file_range`) for a

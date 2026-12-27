@@ -1,4 +1,4 @@
-//! Reads whose cache drop was skipped, dropped once memory gets short (`VICTORY_DROP_SKIPPED=1`, runtime, off, no
+//! Reads whose cache drop was skipped, dropped once memory gets short (`VICTORY_DROP_SKIPPED`, runtime, on, `=0` = old, no
 //! warm; part of `VICTORY_HOST_SLIM=1`).
 //!
 //! [`super::drop_range_pressed`] leaves a range in the page cache while there is room, and nothing came back for it: in
@@ -188,7 +188,7 @@ static BOOK: OnceLock<Option<&'static Book>> = OnceLock::new();
 #[inline]
 pub(super) fn book() -> Option<&'static Book> {
     *BOOK.get_or_init(|| {
-        let wanted = cfg!(all(unix, target_env = "gnu")) && super::enabled() && crate::slim::asked("VICTORY_DROP_SKIPPED");
+        let wanted = cfg!(all(unix, target_env = "gnu")) && super::enabled() && crate::slim::wanted("VICTORY_DROP_SKIPPED");
         if !wanted {
             return None;
         }
