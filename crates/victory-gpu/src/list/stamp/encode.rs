@@ -120,6 +120,20 @@ pub(in crate::list) fn resolved_shape(
     with_mapping(shape, unordered, view, victory_vulkan::component_mapping::enabled()).with_mips(mips)
 }
 
+/// The level a committed SRV's view starts at, and its shape. A view of a depth or stencil plane (and every view under
+/// `VICTORY_VIEW_MIP=0|uav`) starts at level 0 whatever it asks for.
+pub(super) fn committed_sampled(
+    view: Option<&[u32]>,
+    plane: crate::target::Plane,
+    desc: Option<&crate::resource::ResourceDesc>,
+) -> (u32, ViewShape) {
+    let asked = view.map_or(0, crate::resource::first_mip);
+    let first = if plane == crate::target::Plane::Default { super::committed_mip(asked, false) } else { 0 };
+    let shape = resolved_shape(false, view, desc);
+    // Its number of levels counts from the level it asked for: from another one it would end too early.
+    (first, if first == asked { shape } else { shape.with_mips(0) })
+}
+
 /// `shape` with the SRV mapping of `view` when `on` (a UAV takes none: a
 /// storage view must keep the identity).
 pub(in crate::list) fn with_mapping(shape: ViewShape, unordered: bool, view: Option<&[u32]>, on: bool) -> ViewShape {
@@ -184,5 +198,23 @@ mod tests {
         assert_eq!(shape(2, 7).levels(7), 7);
         assert_ne!(shape(2, 3).key(98), shape(2, 7).key(98));
         assert_eq!(shape(2, 3).key(98) >> 28 & 0xf, 0, "bits 28..=31 are the first level's");
+    }
+
+    /// A view of level 3 of a depth plane starts at level 0 here: an end one level on from there hides level 3 from a LOD of 3.
+    #[test]
+    fn the_end_of_a_view_counts_from_the_level_it_asked_for() {
+        use crate::target::Plane;
+        let depth = crate::resource::ResourceDesc::sampled(19, 2048, 2048).with_mips_and_flags(12, 2);
+        for (plane, format) in [(Plane::Default, 28), (Plane::Depth, 21), (Plane::Stencil, 22)] {
+            for (asked, count) in [(0, 1), (3, 1), (2, 5)] {
+                let (first, shape) = committed_sampled(Some(&[format, 4, 0x1688, 0, asked, count, 0, 0, 0, 0]), plane, Some(&depth));
+                let end = first + shape.levels(12 - first);
+                if first == asked {
+                    assert_eq!(end, asked + count, "{plane:?} {asked}+{count}");
+                } else {
+                    assert_eq!((first, end), (0, 12), "{plane:?} {asked}+{count}: every level, as before");
+                }
+            }
+        }
     }
 }
