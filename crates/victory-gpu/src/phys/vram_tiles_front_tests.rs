@@ -146,3 +146,155 @@ fn an_entry_holds_its_bytes_under_its_epoch_only() {
     assert_eq!(g.until(11 * P, 12 * P, 3), until);
     assert_eq!(g.until(11 * P, 12 * P, 4), 0);
 }
+
+/// `VICTORY_PROMOTE_FRONT_KEEP`: remaps do not move the epoch, a lifted backoff and a refused give-back do. The queue ends up as
+/// if every request had asked it, step by step.
+#[test]
+fn entries_that_outlive_a_remap_leave_the_queue_as_the_asks_would() {
+    let base = Instant::now();
+    for seed in [0x9e37_79b9_7f4a_7c15u64, 0x1234_5678_9abc_def1, 77, 4242, 9001] {
+        let mut rng = Rng(seed);
+        let (mut reference, mut kept) = (Queue::default(), Queue::default());
+        let mut askers = [Asker::new(true), Asker::new(true), Asker::new(false)];
+        let (mut now, mut epoch, mut skipped, mut lifts) = (base, 1u64, 0u64, 0u64);
+        for step in 0..12_000u64 {
+            now += Duration::from_millis(match rng.below(60) {
+                0 => 2500,
+                1..=3 => 300,
+                _ => rng.below(8),
+            });
+            match rng.below(24) {
+                0 | 1 => {
+                    work(&mut reference, &mut Rng(seed ^ step), now);
+                    work(&mut kept, &mut Rng(seed ^ step), now);
+                }
+                2 => {
+                    // An overdue drain: half of the batch was not walked.
+                    let refused = [&mut reference, &mut kept].map(|q| {
+                        let batch = q.take();
+                        let (walked, rest) = batch.split_at(batch.len() / 2);
+                        q.finish_with(walked, &vec![true; walked.len()], now, Duration::from_secs(8));
+                        q.give_back(rest)
+                    });
+                    epoch += u64::from(refused[1] != 0);
+                }
+                3 if rng.below(8) == 0 => {
+                    assert_eq!(reference.lift_backoff(now), {
+                        let lifted = kept.lift_backoff(now);
+                        epoch += u64::from(lifted != 0);
+                        lifts += lifted;
+                        lifted
+                    });
+                }
+                _ => {
+                    let page = 0x1_0000_0000 + rng.below(300) * P;
+                    let (address, span) = match rng.below(10) {
+                        0 => (page + rng.below(P), 3 * P + rng.below(P)),
+                        1 => (page, 1 + rng.below(8 * P)),
+                        _ => (page + rng.below(P), 1 + rng.below(512)),
+                    };
+                    let want = reference.push_quiet(address, span, now).0;
+                    let who = &mut askers[rng.below(3) as usize];
+                    match who.request(&mut kept, address, span, epoch, now) {
+                        Ok(asked) => assert_eq!(asked, want, "step {step}, seed {seed:#x}"),
+                        Err(()) => {
+                            skipped += 1;
+                            assert_eq!(want, Asked::default(), "step {step}, seed {seed:#x}: a skipped request would have queued something");
+                        }
+                    }
+                }
+            }
+            assert!(same(&reference, &kept), "step {step}, seed {seed:#x}: the queues differ");
+        }
+        assert!(skipped > 200 && lifts > 100, "skipped {skipped}, lifted {lifts}");
+    }
+}
+
+#[test]
+fn a_remap_moves_the_epoch_only_without_the_switch() {
+    use super::{Live, answers_shortened, epoch, live};
+    let tile_map = super::super::super::fast::bump_skip_epoch;
+    live::set(Live::PromoteFrontKeep, Some(0));
+    let old = epoch();
+    tile_map();
+    assert_ne!(epoch(), old);
+    live::set(Live::PromoteFrontKeep, Some(1));
+    let kept = epoch();
+    tile_map();
+    assert_eq!(answers_shortened(0), 0);
+    assert_eq!(epoch(), kept);
+    assert_ne!(kept & super::KEPT, old & super::KEPT, "entries of the two ways are never mixed");
+    assert_eq!(answers_shortened(3), 3);
+    assert_ne!(epoch(), kept);
+    live::set(Live::PromoteFrontKeep, None);
+}
+
+/// Five stamping threads over 700 pages each, one of which the others share, with a remap every 330 us (w406: ~430k in ~140 s).
+#[test]
+#[ignore = "bench: prints timings"]
+fn bench_front_keep() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    let run = |keep: bool| {
+        let queue = parking_lot::Mutex::new(Queue::default());
+        let (epoch, stop) = (AtomicU64::new(1), AtomicBool::new(false));
+        let mut out = (0u64, 0u64, 0u64);
+        std::thread::scope(|s| {
+            let threads: Vec<_> = (0..5u64)
+                .map(|t| {
+                    let (queue, epoch, stop) = (&queue, &epoch, &stop);
+                    s.spawn(move || {
+                        let (mut front, mut rng) = (Front::new(), Rng(0x9e37 + t));
+                        let (mut asks, mut locks, mut ns_in) = (0u64, 0u64, 0u64);
+                        while !stop.load(Relaxed) {
+                            let begin = Instant::now();
+                            for _ in 0..64 {
+                                let (lo, hi) = pages(0x1_0000_0000 + (t * 500 + rng.below(700)) * P + 0x100, 256);
+                                let e = epoch.load(Relaxed);
+                                let held = front.until(lo, hi, e);
+                                asks += 1;
+                                if held != 0 && super::definitely_before(held) {
+                                    continue;
+                                }
+                                let now = Instant::now();
+                                locks += 1;
+                                let (asked, quiet) = queue.lock().push_quiet(lo, hi - lo, now);
+                                if !asked.dropped {
+                                    front.remember(lo, hi, e, ns(quiet), true);
+                                }
+                            }
+                            ns_in += begin.elapsed().as_nanos() as u64;
+                            // The rest of a table: ~64 asks in 300 us, about the live rate of a heavy frame.
+                            let rest = Instant::now();
+                            while rest.elapsed() < Duration::from_micros(300) {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        (asks, locks, ns_in)
+                    })
+                })
+                .collect();
+            let begin = Instant::now();
+            while begin.elapsed() < Duration::from_millis(1500) {
+                std::thread::sleep(Duration::from_micros(270));
+                if !keep {
+                    epoch.fetch_add(1, Relaxed);
+                }
+                let mut q = queue.lock();
+                let batch = q.take();
+                q.finish_with(&batch, &[], Instant::now(), Duration::from_secs(8));
+            }
+            stop.store(true, Relaxed);
+            for t in threads {
+                let (a, l, n) = t.join().expect("a stamping thread");
+                out = (out.0 + a, out.1 + l, out.2 + n);
+            }
+        });
+        out
+    };
+    for round in 0..5 {
+        for keep in if round % 2 == 0 { [false, true] } else { [true, false] } {
+            let (asks, locks, ns_in) = run(keep);
+            println!("keep {keep}: {} ns an ask, {} % took the lock ({asks} asks)", ns_in / asks, locks * 100 / asks);
+        }
+    }
+}

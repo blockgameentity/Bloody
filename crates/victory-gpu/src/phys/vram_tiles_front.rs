@@ -14,10 +14,50 @@
 //! counted per thread and added to the shared row every 256. An entry means exactly what a ring entry did (these
 //! bytes were queued, in flight or cooling at the time and nothing asks again before `until`; a tile map epoch
 //! change forgets them), so a skip never changes the queue: `tests::skipped_requests_leave_the_queue_as_the_asks_would`.
+//!
+//! `VICTORY_PROMOTE_FRONT_KEEP=1` (off): entries outlive a tile map epoch. Every remap of the title moves that epoch (w406:
+//! ~430k in one load) and emptied the whole front of every thread, though the queue does not know the epoch and answers the
+//! asks made again as before: 11.4M asks took the global lock for nothing. Only two things end an answer early
+//! ([`answers_shortened`]), and only those forget entries then.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::time::Instant;
+
+use victory_core::ab::live::{self, Live};
+
+/// Set in the epochs of `VICTORY_PROMOTE_FRONT_KEEP`, so that no entry of one way is taken for one of the other.
+const KEPT: u64 = 1 << 63;
+/// How often the queue took back an answer it had given ([`answers_shortened`]).
+static SHORTENED: AtomicU64 = AtomicU64::new(0);
+
+/// The queue lifted the backoff of `n` ranges or refused `n` it was given back: what it said about them no longer holds.
+/// Returns `n`. Called after the change, so an entry made of an older answer never carries the new epoch.
+pub(super) fn answers_shortened(n: u64) -> u64 {
+    if n != 0 {
+        SHORTENED.fetch_add(1, Release);
+    }
+    n
+}
+
+#[cold]
+fn init_keep(cell: &AtomicU8) -> bool {
+    let v = std::env::var("VICTORY_PROMOTE_FRONT_KEEP").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+    cell.store(if v { 2 } else { 1 }, Relaxed);
+    v
+}
+
+/// The epoch under which entries are kept and asked for. Read before the queue is asked.
+#[inline]
+pub(super) fn epoch() -> u64 {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    let keep = live::get(Live::PromoteFrontKeep).unwrap_or_else(|| match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_keep(&ON),
+    });
+    if keep { KEPT | SHORTENED.load(Acquire) } else { super::super::fast::skip_epoch() }
+}
 
 const RING: usize = 64;
 const SETS_LOG2: u32 = 12;

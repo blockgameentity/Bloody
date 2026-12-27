@@ -403,7 +403,7 @@ pub(super) fn cooled() {
         return;
     }
     let lifted = QUEUE.lock().as_mut().map_or(0, |q| q.lift_backoff(Instant::now()));
-    stats::LIFTED.fetch_add(lifted, Relaxed);
+    stats::LIFTED.fetch_add(front::answers_shortened(lifted), Relaxed);
 }
 static WAKE: Condvar = Condvar::new();
 static STARTED_FAST: AtomicBool = AtomicBool::new(false);
@@ -462,7 +462,7 @@ pub(super) fn enabled() -> bool {
 /// Queues `[address, address + span)` for promotion; never waits.
 pub(super) fn request(address: u64, span: u64) {
     let (lo, hi) = pages(address, span);
-    let epoch = super::fast::skip_epoch();
+    let epoch = front::epoch();
     let held = RECENT.with(|r| r.borrow().until(lo, hi, epoch));
     if held != 0 && front::definitely_before(held) {
         ring_hit();
@@ -554,7 +554,7 @@ fn worker() {
             let mut q = QUEUE.lock();
             let q = q.get_or_insert_with(Queue::default);
             q.finish_with(batch, &fruitless, Instant::now(), backoff_cap());
-            DROPPED.fetch_add(q.give_back(unwalked), Relaxed);
+            DROPPED.fetch_add(front::answers_shortened(q.give_back(unwalked)), Relaxed);
         }
         if ordered {
             super::hot::order::note_drain(busy_since.elapsed(), unwalked);

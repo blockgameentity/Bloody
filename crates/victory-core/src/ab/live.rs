@@ -47,6 +47,7 @@ pub enum Live {
     StampLate,
     TexPrepLinger,
     FillAhead,
+    PromoteFrontKeep,
 }
 
 /// Every flippable switch, by its variable.
@@ -89,6 +90,7 @@ pub const SWITCHES: &[(&str, Live)] = &[
     ("VICTORY_STAMP_LATE", Live::StampLate),
     ("VICTORY_TEX_PREP_LINGER", Live::TexPrepLinger),
     ("VICTORY_TABLE_FILL_AHEAD", Live::FillAhead),
+    ("VICTORY_PROMOTE_FRONT_KEEP", Live::PromoteFrontKeep),
 ];
 
 /// The most banks `VICTORY_QUEUE_OVERLAP` makes, and makes without the variable (`victory_gpu::overlap`).
