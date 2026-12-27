@@ -67,6 +67,14 @@ pub(super) struct Flat<'a> {
     ready: HashMap<u32, usize>,
     /// By opcode and operands: the same instruction is written once.
     made: HashMap<Vec<u32>, u32>,
+    /// Across dominating groups (when `VICTORY_RESOLVE_HOIST=1`): `key -> [(group_idx, id, title_dep)]`.
+    made_hist: HashMap<Vec<u32>, Vec<(usize, u32, bool)>>,
+    /// Values derived from a title-memory `OpLoad`.
+    title_dep: HashSet<u32>,
+    /// Current group index and optional cross-group reuse predicate `(prev_group, title_dep) -> bool`.
+    group_idx: usize,
+    reuse: bool,
+    reuse_ok: HashSet<(usize, bool)>,
     /// `Private` variables read.
     pub(super) private: Vec<u32>,
     /// It reads title memory: an address not made of a `u64` in a `Private` variable, the guard header's.
@@ -77,8 +85,37 @@ pub(super) struct Flat<'a> {
 
 impl<'a> Flat<'a> {
     pub(super) fn new(decls: &'a Decls, bound: u32, zeros: u32) -> Self {
-        let (code, ready, made, private, guard) = Default::default();
-        Self { decls, bound, zeros, code, ready, made, private, title: false, guard }
+        let (code, ready, made, made_hist, title_dep, reuse_ok, private, guard) = Default::default();
+        Self {
+            decls,
+            bound,
+            zeros,
+            code,
+            ready,
+            made,
+            made_hist,
+            title_dep,
+            group_idx: 0,
+            reuse: false,
+            reuse_ok,
+            private,
+            title: false,
+            guard,
+        }
+    }
+
+    /// Enables cross-group reuse and records which earlier groups dominate `group_idx`.
+    pub(super) fn begin_group(&mut self, group_idx: usize, mut allow: impl FnMut(usize, bool) -> bool) {
+        self.reuse = true;
+        self.group_idx = group_idx;
+        self.reuse_ok.clear();
+        for g in 0..group_idx {
+            for dep in [false, true] {
+                if allow(g, dep) {
+                    self.reuse_ok.insert((g, dep));
+                }
+            }
+        }
     }
 
     /// The code so far, by rounds.
@@ -97,24 +134,44 @@ impl<'a> Flat<'a> {
 
     /// `op` with the result type and the operands after the result id.
     fn emit(&mut self, op: u32, ty: u32, rest: &[u32]) -> Option<u32> {
+        self.emit_inner(op, ty, rest, false)
+    }
+
+    fn emit_inner(&mut self, op: u32, ty: u32, rest: &[u32], force_title: bool) -> Option<u32> {
         let key: Vec<u32> = [&[op, ty], rest].concat();
+        if self.reuse
+            && let Some(hist) = self.made_hist.get(&key)
+            && let Some(&(_, id, _)) = hist
+                .iter()
+                .find(|&&(g, _, dep)| g < self.group_idx && self.reuse_ok.contains(&(g, dep || force_title)))
+        {
+            return Some(id);
+        }
         if let Some(&id) = self.made.get(&key) {
             return Some(id);
         }
         let id = self.id();
         let words = encode(op, &[&[ty, id], rest].concat());
         let mut round = 0;
+        let mut dep = force_title;
         rewrite_values(op, &mut words[1..].to_vec(), |v| {
             round = round.max(self.ready.get(&v).copied().unwrap_or(0));
+            dep |= self.title_dep.contains(&v);
             v
         })
         .then_some(())?;
         self.code.push((round, words));
         self.ready.insert(id, round + usize::from(op == OP_LOAD));
+        if dep {
+            self.title_dep.insert(id);
+        }
         if op == OP_IADD && rest.iter().any(|v| self.guard.contains(v)) {
             self.guard.insert(id);
         }
-        self.made.insert(key, id);
+        self.made.insert(key.clone(), id);
+        if self.reuse {
+            self.made_hist.entry(key).or_default().push((self.group_idx, id, dep));
+        }
         Some(id)
     }
 
@@ -214,12 +271,13 @@ impl<'a> Flat<'a> {
                         return None;
                     }
                     let id = if let Some(&(ty, mut addr)) = physical.get(&o[2]) {
-                        self.title |= !self.guard.contains(&addr);
+                        let is_title = !self.guard.contains(&addr);
+                        self.title |= is_title;
                         if let Some(c) = under {
                             addr = self.emit(OP_SELECT, decls.u64_ty, &[c, addr, self.zeros])?;
                         }
                         let ptr = self.emit(OP_TO_PTR, ty, &[addr])?;
-                        self.emit(op, o[0], &[&[ptr], &o[3..]].concat())?
+                        self.emit_inner(op, o[0], &[&[ptr], &o[3..]].concat(), is_title)?
                     } else {
                         let class = classes.get(&o[2]).or(decls.variables.get(&o[2])).copied()?;
                         if class == StorageClass::Private as u32 && decls.variables.contains_key(&o[2]) {

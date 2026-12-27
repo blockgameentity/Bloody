@@ -28,6 +28,7 @@ use super::guard_spv::{
 
 const OP_IADD: u32 = Op::IAdd as u32;
 const OP_IMUL: u32 = Op::IMul as u32;
+const OP_UMUL_EXTENDED: u32 = Op::UMulExtended as u32;
 const OP_BITWISE_AND: u32 = Op::BitwiseAnd as u32;
 const OP_BITWISE_OR: u32 = Op::BitwiseOr as u32;
 const OP_BITWISE_XOR: u32 = Op::BitwiseXor as u32;
@@ -121,6 +122,9 @@ pub(super) fn is_cse_eligible(op: u32, operands: &[u32], glsl_id: u32) -> bool {
             && operands[0] == glsl_id
             && is_pure_glsl(operands[1]);
     }
+    if op == OP_UMUL_EXTENDED {
+        return super::resolve_hoist::enabled();
+    }
     matches!(
         op,
         OP_IADD
@@ -194,6 +198,9 @@ pub(super) fn is_cse_eligible(op: u32, operands: &[u32], glsl_id: u32) -> bool {
 
 #[inline]
 pub(super) fn is_commutative_exact(op: u32) -> bool {
+    if op == OP_UMUL_EXTENDED {
+        return super::resolve_hoist::enabled();
+    }
     matches!(
         op,
         OP_IADD

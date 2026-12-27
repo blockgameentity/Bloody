@@ -191,7 +191,7 @@ pub(super) fn run(bytes: &[u8], dwords: usize) -> Option<Vec<u8>> {
 }
 
 /// The same for a module that writes nothing the helpers read (`order` `None`), or with the calls kept in `order`.
-fn batch(bytes: &[u8], dwords: usize, order: Option<&Order>) -> Option<Vec<u8>> {
+pub(super) fn batch(bytes: &[u8], dwords: usize, order: Option<&Order>) -> Option<Vec<u8>> {
     let mut main = Main::read(bytes)?;
     let (w, insts) = to_words(bytes)?;
     let first = insts.iter().position(|i| i.op == OP_FUNCTION)?;
@@ -240,8 +240,18 @@ fn batch(bytes: &[u8], dwords: usize, order: Option<&Order>) -> Option<Vec<u8>> 
     // What each call answers, then every use of it.
     let mut answers: HashMap<u32, Val> = HashMap::new();
     let whole = whole_uses(&w, &insts[fs..fe]);
+    let reuse = super::resolve_hoist::enabled();
+    let group_locs: Vec<(usize, usize)> = groups.iter().map(|g| (g.at, g.block)).collect();
     let mut code: HashMap<usize, Vec<u32>> = HashMap::new();
-    for g in groups {
+    for (gi, g) in groups.into_iter().enumerate() {
+        if reuse {
+            let (cur_at, cur_blk) = group_locs[gi];
+            flat.begin_group(gi, |prev_g, is_title_dep| {
+                let (prev_at, prev_blk) = group_locs[prev_g];
+                places.before(prev_at, cur_at)
+                    && (!is_title_dep || !places.fences.between((prev_at, prev_blk), (cur_at, cur_blk)))
+            });
+        }
         for c in &g.calls {
             let args: Vec<Val> = c.args.iter().map(|a| {
                 let a = same.get(a).unwrap_or(a);

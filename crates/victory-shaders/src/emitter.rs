@@ -220,6 +220,8 @@ const KEYED: &[&str] = &[
     "VICTORY_SAMPLER_PICK_REUSE",
     "VICTORY_QUAD_SWIZZLE",
     "VICTORY_RESOLVE_BATCH",
+    // `1`: hoist duplicate `ptr_check_root_reach`, reuse flattened resolve ops across groups, and clean up post-batch (`emitter/resolve_hoist.rs`).
+    "VICTORY_RESOLVE_HOIST",
     "VICTORY_RESOLVE_REDIRECT",
     "VICTORY_REACH_SPLIT",
     "VICTORY_REACH_FUSE",

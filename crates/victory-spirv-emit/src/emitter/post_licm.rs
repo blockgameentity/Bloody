@@ -58,6 +58,7 @@ fn finish(
     if super::dead_calls::enabled() {
         spirv = super::dead_calls::run(spirv);
     }
+    super::resolve_hoist::hoist_root_reach(&mut spirv, roles);
     let above_cap = super::inline_auto::apply(stage, &mut spirv);
     super::inloop_lca::apply(stage, &mut spirv, roles);
     super::inline_loops::apply(&mut spirv, above_cap);
@@ -112,6 +113,7 @@ fn finish(
     super::cfg_simplify::apply(&mut spirv);
     super::zero_redirect::apply(&mut spirv);
     super::resolve_batch::apply(stage, program, roles, interlock, &mut spirv);
+    super::resolve_hoist::post_batch(&mut spirv);
     super::root_load_cse::apply(&mut spirv);
     if !super::read_load_cse::wants_fresh(program) {
         super::read_load_cse::apply(&mut spirv);

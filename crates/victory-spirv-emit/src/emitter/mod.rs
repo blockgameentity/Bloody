@@ -154,6 +154,8 @@ pub(crate) mod cfg_simplify;
 pub(crate) mod const_fold_late;
 pub(crate) mod late_gvn;
 pub(crate) mod private_promote;
+pub(crate) mod resolve_hoist;
+mod resolve_hoist_post;
 pub(crate) mod sampler_hoist;
 pub(crate) mod switch;
 mod bounds_unswitch;

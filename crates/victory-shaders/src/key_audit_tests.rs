@@ -139,6 +139,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_STALE_LANES",
         "VICTORY_SAMPLER_PICK_REUSE",
         "VICTORY_ROOT_LOAD_CSE",
+        "VICTORY_RESOLVE_HOIST",
         "VICTORY_OUTPUT",
         "VICTORY_TAA_WIDTH",
         "VICTORY_PYRAMID_4X3",

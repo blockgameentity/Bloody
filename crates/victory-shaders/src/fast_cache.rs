@@ -340,6 +340,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RESOLVE_SPECULATE",
     // `1`: buffer guard / range-check coalescing (`emitter/guard_coalesce.rs`).
     "VICTORY_GUARD_COALESCE",
+    // `1`: hoist duplicate `ptr_check_root_reach`, reuse flattened resolve ops across groups, and clean up post-batch (`emitter/resolve_hoist.rs`).
+    "VICTORY_RESOLVE_HOIST",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
