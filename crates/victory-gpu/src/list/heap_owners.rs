@@ -58,6 +58,21 @@ pub(crate) fn has(tex_addr: u64) -> bool {
     OWNER_LOCK.lock(shard_of_bucket(bucket(tex_addr))).as_ref().is_some_and(|m| m.contains_key(&tex_addr))
 }
 
+/// Whether a descriptor noted for the texture at `tex_addr` still names it. Yes when that cannot be told: a slot that cannot be read, or
+/// as many notes as are kept. A descriptor the title let go but did not write over counts as well.
+pub(crate) fn named(tex_addr: u64) -> bool {
+    let slots = OWNER_LOCK.lock(shard_of_bucket(bucket(tex_addr))).as_ref().and_then(|m| m.get(&tex_addr).cloned()).unwrap_or_default();
+    slots.len() >= PER_TEXTURE
+        || slots.into_iter().any(|slot| {
+            !super::tex_lazy::slot_readable(slot)
+                || match crate::descriptor::record_at(slot).and_then(crate::descriptor::view_of_record) {
+                    Some(crate::descriptor::View::Placed(_, _, view)) => u64::from(view[10]) | u64::from(view[11]) << 32 == tex_addr,
+                    // A view of another kind, or none this side can read.
+                    _ => true,
+                }
+        })
+}
+
 /// Makes the images and sampled slots the heap's descriptors of the texture at `tex_addr` ask for, so that stamping those again finds them.
 pub(crate) fn make_views(tex_addr: u64) {
     for (desc, first, plane, format, shape) in views(tex_addr) {
@@ -142,6 +157,11 @@ mod tests {
             note(at(i as u64), tex);
         }
         assert_eq!(views(tex).iter().map(|v| v.1).collect::<Vec<_>>(), [0, 2]);
+        assert!(named(tex));
+        for i in 0..3 {
+            test_record(at(i), view(tex + 0x10000, 0));
+        }
+        assert!(!named(tex), "all of them were given to another texture");
         assert_eq!(take(tex).len(), 4, "they stay noted until they are taken");
         assert!(views(tex).is_empty());
     }
