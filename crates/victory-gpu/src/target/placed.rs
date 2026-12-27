@@ -36,9 +36,9 @@ pub(super) use super::detile::fast_mip_range_with;
 
 mod views;
 pub(super) use views::{cached_view_from, cached_view_from_rel_iter, view_from, view_from_rel};
-use views::{alias_view_dxgi, alias_view_dxgi_quiet};
+use views::{alias_view_dxgi, alias_view_dxgi_quiet, check_and_prepare_direct_hit, image_geom_matches};
 #[cfg(test)]
-use views::alias_view_dxgi_with;
+use views::{ExistingMatch, alias_view_dxgi_with, check_target_desc_with, placed_existing_matches};
 
 /// Inserts a `Target` backed by an already-uploaded physical `TrackedImage`.
 fn insert_aliased_target(
@@ -150,6 +150,7 @@ fn read_first_alias_view(
     key: usize,
     frame: u64,
     check_base: Option<u32>,
+    expect_geom: Option<(u32, u32, u32, u32, u32)>,
     view_first: u32,
     plane: Plane,
     view_dxgi: u32,
@@ -160,7 +161,9 @@ fn read_first_alias_view(
     resolve_placed_hit_with(
         || {
             TARGETS.with_ref(key, |target| {
-                if check_base.is_some_and(|base| target.from > base) {
+                if check_base.is_some_and(|base| target.from > base)
+                    || expect_geom.is_some_and(|g| !image_geom_matches(target.image.description(), target.mip_shift, g))
+                {
                     return Err(());
                 }
                 target.touch_frame(frame);
@@ -172,7 +175,9 @@ fn read_first_alias_view(
         || {
             let dxgi = alias_view_dxgi(view_dxgi, resource_dxgi, plane);
             TARGETS.with_mut(key, |target| {
-                if check_base.is_some_and(|base| target.from > base) {
+                if check_base.is_some_and(|base| target.from > base)
+                    || expect_geom.is_some_and(|g| !image_geom_matches(target.image.description(), target.mip_shift, g))
+                {
                     return Err(());
                 }
                 target.touch_frame(frame);
@@ -212,6 +217,7 @@ pub(crate) fn view_for_existing(
         owner,
         frame,
         check_base,
+        None,
         view_first,
         plane,
         view_dxgi,
@@ -259,6 +265,7 @@ pub(crate) fn sampled_placed_view(
             owner,
             frame,
             None,
+            None,
             first,
             plane,
             view_dxgi,
@@ -276,22 +283,24 @@ pub(crate) fn sampled_placed_view(
     } else {
         mip_range(desc, first, layout.get().map(|t| &t.planes[0].layout))
     };
-    // A target already under this address may have been made from another resource's
-    // description (a placed `R32_UINT` UAV that packs `R9G9B9E5`/`R11G11B10`, made by
-    // `storage_placed_view`, which `hazard::written_alias` need not recognise): a null-desc
-    // SRV must view it as *this* resource's format, as the written-alias branch does, or the
-    // float sample reads the packed bits in red and 0 in green and blue.
-    if let Some(hit) = read_first_alias_view(
-        device,
-        key,
-        frame,
-        Some(base),
-        view_first,
-        plane,
-        view_dxgi,
-        resource_dxgi,
-        shape,
-    ) {
+    // A target already under this address may be a legal GPU-written format alias (e.g. a placed
+    // `R32_UINT` UAV packing `R9G9B9E5`/`R11G11B10`, made by `storage_placed_view`, which
+    // `hazard::written_alias` need not recognise), or an unrelated texture left at a recycled
+    // address. `check_and_prepare_direct_hit` keeps the former and retires the latter.
+    if let Some(expect_geom) = check_and_prepare_direct_hit(key, addr, desc)
+        && let Some(hit) = read_first_alias_view(
+            device,
+            key,
+            frame,
+            Some(base),
+            expect_geom,
+            view_first,
+            plane,
+            view_dxgi,
+            resource_dxgi,
+            shape,
+        )
+    {
         match hit {
             Ok(Some(res)) => {
                 crate::hazard::note_bind_with_span(
@@ -306,8 +315,11 @@ pub(crate) fn sampled_placed_view(
             }
             Ok(None) => return None,
             Err(()) => {
-                // Made from a later level than this view reads: make it again.
-                crate::hazard::retiring(key, crate::hazard::Reason::MipBase);
+                if expect_geom.is_some() && crate::hazard::gpu_written(key) {
+                    return None;
+                }
+                // Made from a later level than this view reads, or read-only geometry differed with no description record: make it again.
+                crate::hazard::retiring(key, if expect_geom.is_some() { crate::hazard::Reason::DescChanged } else { crate::hazard::Reason::MipBase });
                 super::made::retire(key);
             }
         }
@@ -352,6 +364,7 @@ pub(crate) fn sampled_placed_view(
                 device,
                 owner,
                 frame,
+                None,
                 None,
                 first,
                 plane,
@@ -483,6 +496,7 @@ pub(crate) fn sampled_placed_view(
             device,
             owner,
             frame,
+            None,
             None,
             first,
             plane,
