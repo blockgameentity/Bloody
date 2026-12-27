@@ -203,6 +203,8 @@ pub struct Report {
     pub tax: Option<crate::tax::Tax>,
     pub placement: Option<crate::placement::Placement>, // `placement`: views over PCIe, after the run
     pub inrun: Option<crate::inrun_report::Section>, // the in-run A/B (`ab` lines)
+    /// `warm_parts::line`.
+    pub warm_parts: Option<String>,
     pub draw_stats: Vec<String>, // `draw stats` lines of a `VICTORY_DRAW_STATS` run
     /// Non-zero % of the priority passes, by shader-family name (`passes.md`).
     pub lit_world: Option<crate::lit_world::LitWorld>,
@@ -282,6 +284,7 @@ impl Report {
             tax: None,
             placement: None,
             inrun: None,
+            warm_parts: None,
             draw_stats: Vec::new(),
             lit_world: None,
             srv_mapping: None,

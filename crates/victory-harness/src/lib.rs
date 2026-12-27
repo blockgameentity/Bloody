@@ -19,6 +19,7 @@ pub mod collector;
 pub mod contact_sheet;
 pub mod data_dir;
 pub mod draw_stats;
+pub mod warm_parts;
 pub mod env_banner;
 pub mod gpu_bisect;
 pub mod gpu_guard;

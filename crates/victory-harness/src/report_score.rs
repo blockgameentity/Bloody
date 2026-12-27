@@ -33,6 +33,7 @@ pub fn attach(report: &mut Report, log: &Path) {
         crate::cache_state::CacheState::from_reader(std::io::BufReader::new(f), perf.as_ref())
     });
     report.score = root_of(report, cache.as_ref()).as_ref().and_then(Scoreboard::from_json);
+    report.warm_parts = log.parent().and_then(|out| crate::warm_parts::line(log, out));
     report.tax = crate::tax::after_run(report.perf.as_ref(), log);
     report.placement = crate::placement::after_run(report.perf.as_ref(), report.counters.as_ref(), log);
     if let (Some(dir), Some(steady)) = (log.parent(), report.perf.as_ref().and_then(|p| p.steady_window)) {

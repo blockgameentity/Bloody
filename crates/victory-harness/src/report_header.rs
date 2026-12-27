@@ -132,7 +132,7 @@ impl Report {
         if let Some(perf) = &self.perf {
             lines.extend(perf.lines());
         }
-        lines.extend(self.draw_stats.iter().cloned());
+        lines.extend(self.warm_parts.iter().chain(&self.draw_stats).cloned());
         if let Some(tax) = &self.tax {
             lines.extend(tax.lines());
         }
