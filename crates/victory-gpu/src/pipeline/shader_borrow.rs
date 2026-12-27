@@ -21,6 +21,15 @@ impl Kept {
         self.0.insert(hash(bytes).as_u128(), bytes);
     }
 
+    /// The container whose hash starts with these 16 hex digits.
+    fn find_hex(&self, hash16: &str) -> Option<&'static [u8]> {
+        if hash16.len() != 16 {
+            return None;
+        }
+        let want = u64::from_str_radix(hash16, 16).ok()?;
+        self.0.iter().find(|(k, _)| (**k >> 64) as u64 == want).map(|(_, b)| *b)
+    }
+
     fn find(&self, identity: Hash, len: usize) -> Option<&'static [u8]> {
         self.0.get(&identity.as_u128()).copied().filter(|b| b.len() == len)
     }
@@ -29,10 +38,19 @@ impl Kept {
 static KEPT: OnceLock<Kept> = OnceLock::new();
 /// Containers and bytes: owned, borrowed.
 static TALLY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Containers asked for by hash: not in the index, found.
+static AS_HEX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// An index to fill, while the switch is on and there is none yet.
 pub(super) fn index_wanted() -> Option<Kept> {
     (KEPT.get().is_none() && victory_core::slim::wanted("VICTORY_SHADER_BORROW")).then(Kept::default)
+}
+
+/// [`Kept::find_hex`] in the published index; `None` too while there is none.
+pub(super) fn kept_as(hash16: &str) -> Option<&'static [u8]> {
+    let found = KEPT.get()?.find_hex(hash16);
+    AS_HEX[usize::from(found.is_some())].fetch_add(1, Relaxed);
+    found
 }
 
 pub(super) fn publish(kept: Kept) {
@@ -56,6 +74,9 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     for (name, n) in ["owned", "owned_bytes", "borrowed", "borrowed_bytes"].into_iter().zip(&TALLY) {
         out.push((format!("shader_bytes.{name}"), n.load(Relaxed)));
     }
+    for (name, n) in ["twin_missed", "twin_found"].into_iter().zip(&AS_HEX) {
+        out.push((format!("shader_bytes.{name}"), n.load(Relaxed)));
+    }
     out.push(("shader_bytes.index".to_owned(), KEPT.get().map_or(0, |k| k.0.len() as u64)));
 }
 
@@ -74,6 +95,12 @@ mod tests {
             assert!(matches!(got, Cow::Borrowed(p) if p.as_ptr() == b.as_ptr() && p == title));
             assert!(matches!(keep_in(None, hash(&title), &title), Cow::Owned(v) if v == title), "no index yet");
         }
+        for b in FILE {
+            let hex = &hash(b).to_hex()[..16];
+            assert_eq!(kept.find_hex(hex).map(<[u8]>::as_ptr), Some(b.as_ptr()), "what a scan of the file finds");
+            assert!(kept.find_hex(&hex[..15]).is_none() && Kept::default().find_hex(hex).is_none());
+        }
+        assert!(kept.find_hex(&hash(b"DXBC four").to_hex()[..16]).is_none());
         let other = b"DXBC four".to_vec();
         assert!(matches!(keep_in(Some(&kept), hash(&other), &other), Cow::Owned(v) if v == other));
         assert!(matches!(keep_in(Some(&kept), hash(FILE[0]), b"DXBC"), Cow::Owned(_)), "another length");

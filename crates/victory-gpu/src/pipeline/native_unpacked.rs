@@ -103,8 +103,13 @@ pub(super) fn for_each(mut f: impl FnMut(&'static [u8])) {
     if let Some(index) = index {
         super::shader_borrow::publish(index);
     }
-    // The pass faulted the whole file in (188 MiB of clean pages that count against the run); the
-    // few thousand containers a load reads fault back from the page cache.
+    release();
+}
+
+/// After a pass over all of it the whole file is resident (188 MiB of clean pages that count against the run): lets the
+/// pages go. The few thousand containers a load reads fault back from the page cache.
+pub(super) fn release() {
+    let Some((map, _)) = STORE.get().and_then(|s| s.kept.as_ref()) else { return };
     if release_wanted(std::env::var("VICTORY_SHADER_KEEP_RELEASE").ok().as_deref()) {
         crate::host_os::release_mapped_pages(map);
     }

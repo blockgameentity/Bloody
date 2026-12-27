@@ -188,6 +188,27 @@ pub(crate) fn container_for(code: &[u8]) -> Option<&'static [u8]> {
 
 /// Unpacks and returns a container from `shaders.rpf` matching the 16-hex content `hash16`.
 pub(crate) fn unpack_matching_hash(hash16: &str) -> Option<&'static [u8]> {
+    if !twin_index() {
+        return scan_for_hash(hash16);
+    }
+    if let Some(bytes) = super::shader_borrow::kept_as(hash16) {
+        return Some(bytes);
+    }
+    let found = scan_for_hash(hash16);
+    // The pass read every kept container again.
+    super::native_unpacked::release();
+    found
+}
+
+/// `VICTORY_TWIN_INDEX=1` (runtime, off, no warm; part of `VICTORY_HOST_SLIM=1`): a container asked for by hash is looked
+/// up in the index the boot prefetch made. Without it each new hash (twice in w406, the vignette twins) hashes all 18,974
+/// kept containers on the binding thread, and that leaves the 187 MiB file resident for the run after the prefetch let it go.
+fn twin_index() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| victory_core::slim::asked("VICTORY_TWIN_INDEX"))
+}
+
+fn scan_for_hash(hash16: &str) -> Option<&'static [u8]> {
     let index = index()?;
     let mut seen_offsets = rustc_hash::FxHashSet::default();
     for place in index.by_header.values() {
