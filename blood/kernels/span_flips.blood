@@ -1,0 +1,422 @@
+/// Zero-`setjmp`, 100%-safe streaming merge of sorted disjoint `[lo, hi)` spans with sorted
+/// `(va, on)` page flips, using branchless `std.core.select_u64` and AVX2 `u64x4` bulk copies.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)` and rooted by
+/// `victory_blood_span_flips_anchor`.
+///
+/// Input invariants:
+/// - `spans` is interleaved `[lo_0, hi_0, lo_1, hi_1, ...]` of length `2 * ns`, strictly sorted,
+///   disjoint, and non-adjacent (`lo_i < hi_i < lo_{i+1}`).
+/// - `flips_va` (length `nf`) is strictly increasing page-aligned addresses.
+/// - `flips_on` (length `>= nf`) holds `0` (clear) or `1` (set).
+/// - `out` has length `>= 2 * (ns + nf)`.
+///
+/// Return value:
+/// - `(out_spans << 1) | changed` (`changed` is `0` or `1`), or `u64::MAX` on invalid lengths.
+/// - Note: `changed == 0` iff no flip toggled a page's membership (for page-aligned unique flips).
+namespace kernels
+
+const SPAN_FLIPS_ERR: u64 = 0xffff_ffff_ffff_ffff
+
+@inline(always) @overflow(wrap)
+fn sf_sat_add(a: u64, b: u64) -> u64 {
+    let s = a + b
+    std.core.select_u64(s < a, SPAN_FLIPS_ERR, s)
+}
+
+@inline(always) @overflow(wrap)
+fn sf_max(a: u64, b: u64) -> u64 {
+    std.core.select_u64(a > b, a, b)
+}
+
+/// Copies `words` u64 elements from `spans[src_at..]` to `out[dst_at..]` using 2x-unrolled
+/// AVX2 `u64x4` loads/stores (64 B = 4 spans per iteration).
+@inline(always) @overflow(wrap)
+fn copy_words_u64x4(spans: [u64], src_at: u64, mut out: [u64], dst_at: u64, words: u64) {
+    let s_len = spans.len()
+    let d_len = out.len()
+    if words == 0 || src_at > s_len || words > s_len - src_at || dst_at > d_len || words > d_len - dst_at {
+        return
+    }
+    let s = src_at
+    let d = dst_at
+    let s_end = src_at + words
+    let d_end = dst_at + words
+    while s + 8 <= s_end && d + 8 <= d_end {
+        let v0 = std.simd.u64x4.load_slice(spans, s)
+        let v1 = std.simd.u64x4.load_slice(spans, s + 4)
+        std.simd.u64x4.store_slice(v0, mut out, d)
+        std.simd.u64x4.store_slice(v1, mut out, d + 4)
+        s += 8
+        d += 8
+    }
+    while s + 4 <= s_end && d + 4 <= d_end {
+        let v = std.simd.u64x4.load_slice(spans, s)
+        std.simd.u64x4.store_slice(v, mut out, d)
+        s += 4
+        d += 4
+    }
+    while s < s_end && d < d_end {
+        out[d] = spans[s]
+        s += 1
+        d += 1
+    }
+}
+
+/// Finds the first span index `idx` in `[lo, ns)` with `spans[2*idx + 1] >= va` using
+/// exponential galloping + branchless binary search.
+@inline(always) @overflow(wrap)
+fn gallop_hi_ge(spans: [u64], lo: u64, ns: u64, va: u64) -> u64 {
+    let step: u64 = 4
+    let cur = lo
+    while cur < ns {
+        let hi_idx = (cur << 1) + 1
+        if hi_idx >= spans.len() {
+            return ns
+        }
+        if spans[hi_idx] >= va {
+            break
+        }
+        let next = cur + step
+        cur = std.core.select_u64(next < cur, ns, next)
+        step = step << 1
+    }
+    let a = lo
+    let b = std.core.select_u64(cur < ns, cur, ns)
+    // Standard branchless binary search in [a, b).
+    let rem = b - a
+    while rem > 0 {
+        let half = rem >> 1
+        let mid = a + half
+        let hi_idx = (mid << 1) + 1
+        if hi_idx >= spans.len() {
+            return ns
+        }
+        let lt = spans[hi_idx] < va
+        a = std.core.select_u64(lt, mid + 1, a)
+        rem = std.core.select_u64(lt, rem - half - 1, half)
+    }
+    a
+}
+
+/// Returns the index `idx` in `[lo, ns)` of the first span with `hi > va` (or `ns` if none).
+@inline(always) @overflow(wrap)
+fn bsearch_hi_gt(spans: [u64], lo: u64, ns: u64, va: u64) -> u64 {
+    let a = lo
+    let rem = ns - lo
+    while rem > 0 {
+        let half = rem >> 1
+        let mid = a + half
+        let hi_idx = (mid << 1) + 1
+        if hi_idx >= spans.len() {
+            return ns
+        }
+        let le = spans[hi_idx] <= va
+        a = std.core.select_u64(le, mid + 1, a)
+        rem = std.core.select_u64(le, rem - half - 1, half)
+    }
+    a
+}
+
+/// Emits remaining `set` flips (after all input spans are exhausted), merging adjacent ones.
+@inline(always) @overflow(wrap)
+fn emit_tail_sets(
+    flips_va: [u64],
+    flips_on: [u8],
+    fi_start: u64,
+    nf: u64,
+    granule: u64,
+    mut out: [u64],
+    oi_start: u64,
+    changed_in: u64,
+) -> u64 {
+    let fi = fi_start
+    let oi = oi_start
+    let changed = changed_in
+    let has_cur: u64 = 0
+    let cur_lo: u64 = 0
+    let cur_hi: u64 = 0
+    let out_len = out.len()
+    while fi < nf {
+        let va = flips_va[fi]
+        let on = flips_on[fi]
+        fi += 1
+        if on != 0 {
+            changed = 1
+            let va_end = sf_sat_add(va, granule)
+            if has_cur == 0 {
+                cur_lo = va
+                cur_hi = va_end
+                has_cur = 1
+            } else if va <= cur_hi {
+                cur_hi = sf_max(cur_hi, va_end)
+            } else {
+                let d = oi << 1
+                if d + 1 < out_len {
+                    out[d] = cur_lo
+                    out[d + 1] = cur_hi
+                    oi += 1
+                }
+                cur_lo = va
+                cur_hi = va_end
+            }
+        }
+    }
+    if has_cur != 0 {
+        let d = oi << 1
+        if d + 1 < out_len {
+            out[d] = cur_lo
+            out[d + 1] = cur_hi
+            oi += 1
+        }
+    }
+    (oi << 1) | changed
+}
+
+/// Fast probe: returns `0` if none of `flips` changes membership in `spans`, `1` if at least
+/// one flip changes membership (or `u64::MAX` on invalid lengths).
+@c_fn("victory_blood_span_flips_probe", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_span_flips_probe(
+    spans: [u64],
+    flips_va: [u64],
+    flips_on: [u8],
+) -> u64 {
+    let spans_len = spans.len()
+    let nf = flips_va.len()
+    if (spans_len & 1) != 0 || flips_on.len() < nf {
+        return SPAN_FLIPS_ERR
+    }
+    let ns = spans_len >> 1
+    let lo: u64 = 0
+    let fi: u64 = 0
+    while fi < nf {
+        let va = flips_va[fi]
+        let on = flips_on[fi] != 0
+        let idx = bsearch_hi_gt(spans, lo, ns, va)
+        let inside = false
+        if idx < ns {
+            let s_idx = idx << 1
+            if s_idx < spans_len {
+                inside = spans[s_idx] <= va
+            }
+        }
+        if inside != on {
+            return 1
+        }
+        lo = idx
+        fi += 1
+    }
+    0
+}
+
+/// Single-pass streaming merge with exponential gallop + 2x-unrolled AVX2 `u64x4` bulk copy.
+@c_fn("victory_blood_span_flips_tracked", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_span_flips_tracked(
+    spans: [u64],
+    flips_va: [u64],
+    flips_on: [u8],
+    granule: u64,
+    mut out: [u64],
+) -> u64 {
+    let spans_len = spans.len()
+    let nf = flips_va.len()
+    let out_len = out.len()
+    if (spans_len & 1) != 0 || flips_on.len() < nf {
+        return SPAN_FLIPS_ERR
+    }
+    let ns = spans_len >> 1
+    if nf > 0x3fff_ffff_ffff_ffff || ns > 0x3fff_ffff_ffff_ffff - nf {
+        return SPAN_FLIPS_ERR
+    }
+    let cap_spans = ns + nf
+    if (out_len >> 1) < cap_spans {
+        return SPAN_FLIPS_ERR
+    }
+    if nf == 0 {
+        copy_words_u64x4(spans, 0, mut out, 0, spans_len)
+        return ns << 1
+    }
+    if ns == 0 {
+        return emit_tail_sets(flips_va, flips_on, 0, nf, granule, mut out, 0, 0)
+    }
+
+    let si: u64 = 0
+    let fi: u64 = 0
+    let oi: u64 = 0
+    let has_cur: u64 = 0
+    let cur_lo: u64 = 0
+    let cur_hi: u64 = 0
+    let changed: u64 = 0
+
+    while true {
+        if has_cur == 0 {
+            if si >= ns {
+                return emit_tail_sets(flips_va, flips_on, fi, nf, granule, mut out, oi, changed)
+            }
+            if fi >= nf {
+                let rem_words = (ns - si) << 1
+                copy_words_u64x4(spans, si << 1, mut out, oi << 1, rem_words)
+                oi += ns - si
+                return (oi << 1) | changed
+            }
+            let s_idx = si << 1
+            if s_idx + 1 >= spans_len {
+                return emit_tail_sets(flips_va, flips_on, fi, nf, granule, mut out, oi, changed)
+            }
+            let s_lo = spans[s_idx]
+            let s_hi = spans[s_idx + 1]
+            let va = flips_va[fi]
+            if s_hi < va {
+                let end_si = si + 1
+                if end_si < ns {
+                    let nxt_hi_idx = (end_si << 1) + 1
+                    if nxt_hi_idx < spans_len && spans[nxt_hi_idx] < va {
+                        end_si = gallop_hi_ge(spans, end_si + 1, ns, va)
+                        let run = end_si - si
+                        copy_words_u64x4(spans, s_idx, mut out, oi << 1, run << 1)
+                        si = end_si
+                        oi += run
+                        continue
+                    }
+                }
+                let d = oi << 1
+                if d + 1 >= out_len {
+                    return SPAN_FLIPS_ERR
+                }
+                out[d] = s_lo
+                out[d + 1] = s_hi
+                si += 1
+                oi += 1
+            } else if va < s_lo {
+                let on = flips_on[fi]
+                fi += 1
+                if on != 0 {
+                    changed = 1
+                    cur_lo = va
+                    cur_hi = sf_sat_add(va, granule)
+                    has_cur = 1
+                }
+            } else if va == s_hi {
+                let on = flips_on[fi]
+                if on != 0 {
+                    changed = 1
+                    cur_lo = s_lo
+                    cur_hi = sf_sat_add(va, granule)
+                    has_cur = 1
+                    si += 1
+                    fi += 1
+                } else {
+                    let d = oi << 1
+                    if d + 1 >= out_len {
+                        return SPAN_FLIPS_ERR
+                    }
+                    out[d] = s_lo
+                    out[d + 1] = s_hi
+                    si += 1
+                    oi += 1
+                }
+            } else {
+                // s_lo <= va < s_hi
+                cur_lo = s_lo
+                cur_hi = s_hi
+                has_cur = 1
+                si += 1
+            }
+        } else {
+            // Merge any adjacent/overlapping input spans into active `cur`.
+            if si < ns {
+                let s_idx = si << 1
+                if s_idx + 1 < spans_len {
+                    let s_lo = spans[s_idx]
+                    if s_lo <= cur_hi {
+                        let s_hi = spans[s_idx + 1]
+                        cur_hi = sf_max(cur_hi, s_hi)
+                        si += 1
+                        continue
+                    }
+                }
+            }
+            if fi >= nf {
+                let d = oi << 1
+                if d + 1 >= out_len {
+                    return SPAN_FLIPS_ERR
+                }
+                out[d] = cur_lo
+                out[d + 1] = cur_hi
+                oi += 1
+                has_cur = 0
+                continue
+            }
+            let va = flips_va[fi]
+            if va > cur_hi {
+                let d = oi << 1
+                if d + 1 >= out_len {
+                    return SPAN_FLIPS_ERR
+                }
+                out[d] = cur_lo
+                out[d + 1] = cur_hi
+                oi += 1
+                has_cur = 0
+            } else if va == cur_hi {
+                let on = flips_on[fi]
+                if on != 0 {
+                    changed = 1
+                    cur_hi = sf_max(cur_hi, sf_sat_add(va, granule))
+                    fi += 1
+                } else {
+                    let d = oi << 1
+                    if d + 1 >= out_len {
+                        return SPAN_FLIPS_ERR
+                    }
+                    out[d] = cur_lo
+                    out[d + 1] = cur_hi
+                    oi += 1
+                    has_cur = 0
+                }
+            } else {
+                // cur_lo <= va < cur_hi
+                let on = flips_on[fi]
+                fi += 1
+                if on != 0 {
+                    // Already covered by `cur`: no-op.
+                    let va_end = sf_sat_add(va, granule)
+                    if va_end > cur_hi {
+                        changed = 1
+                        cur_hi = va_end
+                    }
+                } else {
+                    changed = 1
+                    let va_end = sf_sat_add(va, granule)
+                    if va > cur_lo {
+                        let d = oi << 1
+                        if d + 1 >= out_len {
+                            return SPAN_FLIPS_ERR
+                        }
+                        out[d] = cur_lo
+                        out[d + 1] = va
+                        oi += 1
+                    }
+                    if va_end < cur_hi {
+                        cur_lo = va_end
+                    } else {
+                        has_cur = 0
+                    }
+                }
+            }
+        }
+    }
+    SPAN_FLIPS_ERR
+}
+
+extern service SpanFlipsSyms {
+    @c_symbol("victory_blood_span_flips_probe")
+    fn probe() -> std.ffi.CFn<fn([u64], [u64], [u8]) -> u64>
+    @c_symbol("victory_blood_span_flips_tracked")
+    fn tracked() -> std.ffi.CFn<fn([u64], [u64], [u8], u64, mut [u64]) -> u64>
+}
+
+/// Roots the `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_span_flips_anchor")
+pub fn victory_blood_span_flips_anchor() -> u64 needs { SpanFlipsSyms } {
+    std.ffi.CFn.raw(SpanFlipsSyms.probe()) ^ std.ffi.CFn.raw(SpanFlipsSyms.tracked())
+}

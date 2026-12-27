@@ -56,6 +56,29 @@ pub(super) fn demote_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_LIGHT_DEMOTE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whether `snapshot_map_light` uses the zero-trap Blood `span_flips` kernel (`VICTORY_BLOOD_SPAN_FLIPS=0` = Rust).
+fn blood_span_flips_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BLOOD_SPAN_FLIPS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Applies strictly sorted `(va, on)` flips (`on`: 0/1) to `prev`, returning `(new_arc, changed)`.
+fn update_spans(prev: &Arc<Vec<(u64, u64)>>, va: &[u64], on: &[u8]) -> (Arc<Vec<(u64, u64)>>, bool) {
+    if va.is_empty() { return (Arc::clone(prev), false); }
+    if blood_span_flips_enabled() {
+        match victory_blood::span_flips::probe_changed_spans(prev, va, on) {
+            Some(false) => return (Arc::clone(prev), false),
+            Some(true) => if let Some((v, chg)) = victory_blood::span_flips::apply_tracked_vec(prev, va, on, GRANULE) {
+                return if chg { (if v.is_empty() { empty_spans() } else { Arc::new(v) }, true) } else { (Arc::clone(prev), false) };
+            },
+            None => {}
+        }
+    }
+    let flips: Vec<(u64, bool)> = va.iter().copied().zip(on.iter().map(|&b| b != 0)).collect();
+    let (v, changed) = apply_flips_tracked(prev, &flips);
+    if changed { (if v.is_empty() { empty_spans() } else { Arc::new(v) }, true) } else { (Arc::clone(prev), false) }
+}
+
 impl<T> TileRegistry<T> {
     /// Remembers a tile a CPU snapshot made readable (see [`Self::take_exposed`]).
     pub fn mark_exposed(&mut self, key: PageKey) {
@@ -234,7 +257,7 @@ impl<T> TileRegistry<T> {
         }
         // The final state of every touched page (a stable sort keeps the order of one page's entries).
         pages.sort_by_key(|p| p.0);
-        let (mut ready, mut pending, mut pn): (Vec<(u64, bool)>, Vec<(u64, bool)>, Vec<(u64, bool)>) = Default::default();
+        let (mut rva, mut ron, mut pva, mut pon, mut nva, mut non): (Vec<u64>, Vec<u8>, Vec<u64>, Vec<u8>, Vec<u64>, Vec<u8>) = Default::default();
         let mut i = 0;
         while i < pages.len() {
             let va = pages[i].0;
@@ -244,43 +267,19 @@ impl<T> TileRegistry<T> {
                 i += 1;
             }
             if what & SPANS != 0 {
-                ready.push((va, matches!(page, Some((false, _)))));
-                pending.push((va, matches!(page, Some((true, _)))));
+                rva.push(va);
+                ron.push(u8::from(matches!(page, Some((false, _)))));
+                pva.push(va);
+                pon.push(u8::from(matches!(page, Some((true, _)))));
             }
             if what & PN != 0 {
-                pn.push((va, matches!(page, Some((_, true)))));
+                nva.push(va);
+                non.push(u8::from(matches!(page, Some((_, true)))));
             }
         }
-        let spans = if ready.is_empty() {
-            Arc::clone(&prev.spans)
-        } else {
-            let (v, changed) = apply_flips_tracked(&prev.spans, &ready);
-            if changed {
-                if v.is_empty() { empty_spans() } else { Arc::new(v) }
-            } else {
-                Arc::clone(&prev.spans)
-            }
-        };
-        let pending_spans = if pending.is_empty() {
-            Arc::clone(&prev.pending_spans)
-        } else {
-            let (v, changed) = apply_flips_tracked(&prev.pending_spans, &pending);
-            if changed {
-                if v.is_empty() { empty_spans() } else { Arc::new(v) }
-            } else {
-                Arc::clone(&prev.pending_spans)
-            }
-        };
-        let (prot_none_spans, pn_changed) = if pn.is_empty() {
-            (Arc::clone(&prev.prot_none_spans), false)
-        } else {
-            let (v, changed) = apply_flips_tracked(&prev.prot_none_spans, &pn);
-            if changed {
-                (if v.is_empty() { empty_spans() } else { Arc::new(v) }, true)
-            } else {
-                (Arc::clone(&prev.prot_none_spans), false)
-            }
-        };
+        let (spans, _) = update_spans(&prev.spans, &rva, &ron);
+        let (pending_spans, _) = update_spans(&prev.pending_spans, &pva, &pon);
+        let (prot_none_spans, pn_changed) = update_spans(&prev.prot_none_spans, &nva, &non);
         let prot_none_gen = if pn_changed { next_prot_none_gen() } else { prev.prot_none_gen };
         let host_spans = Arc::clone(&prev.host_spans);
         // The reach joins `spans` with the host-bound pages: only a real span change can move it.

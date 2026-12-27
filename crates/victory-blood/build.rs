@@ -29,6 +29,7 @@ fn main() {
         "root_scan.blood",
         "bcn_decode.blood",
         "probe_reduce.blood",
+        "span_flips.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
