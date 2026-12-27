@@ -1,4 +1,5 @@
 //! A small range may move into VRAM only while every table slot stamped with its old address is in the trace.
+use super::trace_pending::{Dropped, SAMPLES_MOST, SLICES_MOST, Samples, add, remember};
 use super::*;
 use crate::phys::vram_shadow::counters;
 
@@ -27,7 +28,7 @@ fn a_full_trace_stops_every_move_until_new_lists_were_looked_at() {
     watched(&[RANGE]);
     // More slices than the ring has: past any limit of the trace.
     for i in 0..=65_536u32 {
-        remember((i, 1), sample(0x1000, RANGE));
+        remember((i, 1), &[sample(0x1000, RANGE)]);
     }
     let whole = PENDING.lock().len() == 65_537;
     assert!(whole || !counters::may_move(RANGE.0, RANGE.1), "samples were dropped and the range may still move");
@@ -42,7 +43,7 @@ fn a_full_slice_stops_the_moves_of_the_ranges_it_dropped() {
     watched(&[RANGE, other]);
     let n = 1_000;
     for i in 0..n {
-        remember((7, 1), sample(0x1000 + i * 32, RANGE));
+        remember((7, 1), &[sample(0x1000 + i * 32, RANGE)]);
     }
     let whole = PENDING.lock()[&(7, 1)].len() as u64 == n;
     assert!(whole || !counters::may_move(RANGE.0, RANGE.1), "samples were dropped and the range may still move");
@@ -53,19 +54,19 @@ fn a_full_slice_stops_the_moves_of_the_ranges_it_dropped() {
 fn nothing_is_dropped_while_a_move_is_held() {
     let mut p = Samples::default();
     for i in 0..SLICES_MOST as u32 {
-        assert_eq!(add(&mut p, (i, 1), sample(1, RANGE), false), Dropped::Nothing);
+        assert_eq!(add(&mut p, (i, 1), vec![sample(1, RANGE)], false), Dropped::Nothing);
     }
-    assert_eq!(add(&mut p, (0, 2), sample(1, RANGE), true), Dropped::Nothing);
+    assert_eq!(add(&mut p, (0, 2), vec![sample(1, RANGE)], true), Dropped::Nothing);
     assert_eq!(p.len(), SLICES_MOST + 1);
     for i in 0..=SAMPLES_MOST as u64 {
-        assert_eq!(add(&mut p, (0, 2), sample(1 + i, RANGE), true), Dropped::Nothing);
+        assert_eq!(add(&mut p, (0, 2), vec![sample(1 + i, RANGE)], true), Dropped::Nothing);
     }
     assert_eq!(p[&(0, 2)].len(), SAMPLES_MOST + 1);
-    assert_eq!(add(&mut p, (0, 2), sample(0, RANGE), false), Dropped::This);
+    assert_eq!(add(&mut p, (0, 2), vec![sample(0, RANGE)], false), Dropped::From(0));
     // Stamped again: the last stamp counts.
-    assert_eq!(add(&mut p, (0, 2), Sample { stamped: 9, ..sample(1, RANGE) }, false), Dropped::Nothing);
+    assert_eq!(add(&mut p, (0, 2), vec![Sample { stamped: 9, ..sample(1, RANGE) }], false), Dropped::Nothing);
     assert_eq!(p[&(0, 2)][0].stamped, 9);
-    assert_eq!(add(&mut p, (0, 3), sample(1, RANGE), false), Dropped::All);
+    assert_eq!(add(&mut p, (0, 3), vec![sample(1, RANGE)], false), Dropped::All);
     assert_eq!(p.len(), 1);
 }
 
