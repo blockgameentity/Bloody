@@ -471,6 +471,8 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
 mod policy;
 #[path = "stamp_memo_prefetch.rs"]
 pub(in crate::list) mod prefetch;
+#[path = "stamp_memo_ahead.rs"]
+mod ahead;
 pub(in crate::list) use policy::{NoPeek, Stale, heap_enabled, peek, refresh_keys};
 use policy::refresh_frame;
 

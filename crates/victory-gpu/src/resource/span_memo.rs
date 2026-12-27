@@ -9,12 +9,16 @@
 //! (`list::stamp_memo::retired`, told of each by range), and no tile over it (`vram_tiles::owns`, asked again only when the
 //! tile map changed). Only answers from outside the tile window are kept. The third value, the room from the address to the end
 //! of its buffer, may have shrunk past `size` since; the callers compare it with `size` and nothing else.
+//! The tile map changes many times between two uses of a range, so "no tile here" is also kept by page (`span_memo_pages.rs`).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use crate::list::stamp_memo::{gens_now, retired};
 use crate::phys::vram_tiles;
+
+#[path = "span_memo_pages.rs"]
+mod pages;
 
 /// Pairs of entries (256 KiB a thread): a frame's ~1,300 ranges in as many direct-mapped slots left every second one out.
 const SETS: usize = 2048;
@@ -60,8 +64,14 @@ struct Entry {
     value: (u64, u64, u64),
 }
 
+struct Memo {
+    sets: Vec<[Entry; 2]>,
+    /// Pages without a tile, shared by every range on them.
+    clear: pages::ClearPages,
+}
+
 thread_local! {
-    static MEMO: RefCell<Vec<[Entry; 2]>> = const { RefCell::new(Vec::new()) };
+    static MEMO: RefCell<Memo> = const { RefCell::new(Memo { sets: Vec::new(), clear: pages::ClearPages::new() }) };
 }
 
 #[inline]
@@ -81,7 +91,8 @@ pub(super) fn get_or(
     let set = set_of(address);
     let hit = MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        let e = m.get_mut(set)?.iter_mut().find(|e| e.address == address && e.size == size)?;
+        let Memo { sets, clear } = &mut *m;
+        let e = sets.get_mut(set)?.iter_mut().find(|e| e.address == address && e.size == size)?;
         if e.gens != gens {
             if !retired::unchanged_since(address, size, e.gens) {
                 return None;
@@ -89,7 +100,12 @@ pub(super) fn get_or(
             e.gens = gens;
         }
         if e.tiles != tiles || tiles & 1 != 0 {
-            if vram_tiles::owns(address, size) {
+            let owned = if pages::enabled() {
+                clear.owns(address, size, tiles, vram_tiles::owns)
+            } else {
+                vram_tiles::owns(address, size)
+            };
+            if owned {
                 return None;
             }
             e.tiles = tiles;
@@ -103,11 +119,12 @@ pub(super) fn get_or(
     if address != 0 && !vram_tiles::owns(address, size) && !vram_tiles::window_buffer(found.0) && gens_now() == gens && vram_tiles::generation() == tiles {
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
-            if m.is_empty() {
-                m.resize(SETS, Default::default());
+            let sets = &mut m.sets;
+            if sets.is_empty() {
+                sets.resize(SETS, Default::default());
             }
             // Over its own old answer, else over the one longest not asked for.
-            let pair = &mut m[set];
+            let pair = &mut sets[set];
             let own = pair.iter().position(|e| e.address == address && e.size == size);
             let way = own.unwrap_or(usize::from(pair[1].gens < pair[0].gens));
             pair[way] = Entry { address, size, gens, tiles, value: found };

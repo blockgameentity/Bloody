@@ -430,6 +430,16 @@ pub(super) fn prefetch_key(words: [u32; 2]) {
     });
 }
 
+/// This thread's memo, if it has one yet.
+#[inline]
+pub(super) fn with_memo(f: impl FnOnce(&BloodStampMemo)) {
+    BLOOD_TLS.with(|cell| {
+        if let Some(tls) = cell.borrow().as_deref() {
+            f(&tls.memo);
+        }
+    });
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub(in crate::list) fn memory_stats() -> (usize, usize, usize, usize) {
@@ -575,6 +585,8 @@ pub(in crate::list) unsafe fn scan_table_raw(
     if n_slots == 0 || n_slots > 256 || out_slow_cap < n_slots {
         return None;
     }
+    // SAFETY: the caller guarantees `table_host` readability.
+    unsafe { super::ahead::table(table_host, n_slots) };
     let ctx = build_scan_ctx(table_host, n_slots, super::super::table_shared::recording());
     let stats = BLOOD_TLS.with(|cell| {
         let guard = cell.borrow();
@@ -620,6 +632,8 @@ pub(in crate::list) unsafe fn scan_table_record_raw(
     if n_slots == 0 || n_slots > 256 || out_slow_cap < n_slots {
         return None;
     }
+    // SAFETY: the caller guarantees `table_host` readability.
+    unsafe { super::ahead::table(table_host, n_slots) };
     let ctx = build_scan_ctx(table_host, n_slots, true);
     let use_reval = tile_revalidate_enabled() && ctx.params.tile_gen & 1 == 0;
     let use_frame = frame_inline_enabled();
