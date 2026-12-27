@@ -29,6 +29,7 @@ pub mod tile_fast;
 pub mod pixel_conv;
 pub mod spirv_cost;
 pub mod vk_sanitize;
+pub mod bcpack;
 
 pub use tile_fast::tile_fast;
 

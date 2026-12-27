@@ -3,6 +3,7 @@
 
 use std::sync::OnceLock;
 
+use victory_blood::bcpack::{LaneTables, supported};
 use victory_formats::bcpack::{self, Tables};
 
 use super::{E_NOTIMPL, INVALID_DATA};
@@ -64,7 +65,58 @@ pub(super) fn bcpack_tables() -> Result<&'static Tables, i32> {
 #[cfg(test)]
 pub(super) static TEST_TABLES: OnceLock<Tables> = OnceLock::new();
 
+/// The same models as the Blood lane decoder reads them; `None` where Rust decodes: `VICTORY_BLOOD_BCPACK=0`, or a
+/// processor without AVX2.
+fn bcpack_lanes(tables: &Tables) -> Option<&'static LaneTables> {
+    static LANES: OnceLock<Option<Box<LaneTables>>> = OnceLock::new();
+    #[cfg(test)]
+    static TEST_LANES: OnceLock<Option<Box<LaneTables>>> = OnceLock::new();
+    #[cfg(test)]
+    let lanes = if TEST_TABLES.get().is_some_and(|t| std::ptr::eq(t, tables)) { &TEST_LANES } else { &LANES };
+    #[cfg(not(test))]
+    let lanes = &LANES;
+    lanes
+        .get_or_init(|| {
+            let on = std::env::var_os("VICTORY_BLOOD_BCPACK").is_none_or(|v| v != "0") && supported();
+            on.then(|| LaneTables::new(tables))
+        })
+        .as_deref()
+}
+
 pub(super) fn unpack_bcpack(source: &[u8], fmt: u8, out: &mut [u8]) -> Result<(), i32> {
     let tables = bcpack_tables()?;
-    bcpack::decode(fmt, source, out, tables).map_err(|_| INVALID_DATA)
+    match bcpack_lanes(tables) {
+        Some(lanes) => victory_blood::bcpack::decode(fmt, source, out, tables, lanes),
+        None => bcpack::decode(fmt, source, out, tables),
+    }
+    .map_err(|_| INVALID_DATA)
+}
+
+#[cfg(test)]
+#[test]
+fn the_switch_decides_who_decodes_and_not_what_comes_out() {
+    let tables = bcpack_tables().unwrap();
+    let off = std::env::var_os("VICTORY_BLOOD_BCPACK").is_some_and(|v| v == "0");
+    assert_eq!(bcpack_lanes(tables).is_some(), !off && supported());
+    let mut word = 0x9e37_79b9_7f4a_7c15u64;
+    let mut decoded = 0;
+    for round in 0..2000usize {
+        let source: Vec<u8> = (0..round % 700)
+            .map(|_| {
+                word ^= word << 13;
+                word ^= word >> 7;
+                word ^= word << 17;
+                (word >> 24) as u8
+            })
+            .collect();
+        for bc in [1u8, 3, 4, 5, 6, 7] {
+            let len = if matches!(bc, 1 | 4) { 8 } else { 16 } * (1 + round % 5);
+            let (mut want, mut got) = (vec![0; len], vec![0; len]);
+            let live = bcpack::decode(bc, &source, &mut want, tables).map_err(|_| INVALID_DATA);
+            assert_eq!(unpack_bcpack(&source, bc, &mut got), live, "BC{bc} round {round}");
+            assert!(want == got, "BC{bc} round {round}");
+            decoded += usize::from(live.is_ok());
+        }
+    }
+    assert!(decoded > 100, "{decoded}");
 }

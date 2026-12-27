@@ -39,6 +39,7 @@ fn main() {
         "pixel_conv.blood",
         "spirv_cost.blood",
         "vk_sanitize.blood",
+        "bcpack.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

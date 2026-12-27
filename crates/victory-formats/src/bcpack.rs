@@ -25,8 +25,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-const MODELS: usize = 128;
-const BUCKETS: usize = 9;
+pub const MODELS: usize = 128;
+pub const BUCKETS: usize = 9;
 const HISTORY: usize = 256;
 const DICTIONARY: usize = 255;
 /// rANS: decode while the state is above this, read while below.
@@ -119,6 +119,17 @@ impl Reader<'_> {
 }
 
 impl Tables {
+    /// Model `m` (below 128): each bucket's symbol frequency, and its first
+    /// slot (65536 past the last bucket). Bucket `b > 0` holds `2^(b-1)` symbols.
+    pub fn model(&self, m: usize) -> (&[u32; BUCKETS], &[u32; BUCKETS + 1]) {
+        (&self.freq[m], &self.start[m])
+    }
+
+    /// Whether BC7 control code `code` (below 512) is used.
+    pub fn bc7_code(&self, code: usize) -> bool {
+        self.ctrl7[code] != 0
+    }
+
     /// The tables VIctory ships with.
     pub fn builtin() -> Result<Tables, Error> {
         Tables::parse(include_bytes!("bcpack-tables.bin"))
@@ -256,30 +267,75 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    let block = match bc {
-        1 | 4 => 8,
-        3 | 5 | 6 | 7 => 16,
-        _ => return Err(Error("unsupported BC format")),
-    };
-    if dst.is_empty() || !dst.len().is_multiple_of(block) {
-        return Err(Error("destination is not a whole number of blocks"));
-    }
-    let blocks = dst.len() / block;
-    let (widths, per): (&[u8], usize) = match bc {
-        1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
-        3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
-        4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
-        5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
-        6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
-        _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
-    };
+    let layout = Layout::of(bc, dst.len())?;
+    let (widths, per) = (layout.widths, layout.per);
+    let blocks = dst.len() / layout.block;
     let stride = widths.len() * per;
     let mut records = vec![0u8; blocks * stride];
     let mut next = src.iter().copied();
     lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    unpack_records(bc, &records, stride, dst, tables)
+}
+
+/// [`decode`] with another decoder of the lanes. `rows` gets the lanes' widths,
+/// the symbols a lane gives a block, the input, and 16 bytes a symbol for each
+/// block to fill as [`lanes`] does (the bytes of absent lanes do not matter);
+/// `false` = the stream ends early or is corrupt.
+pub fn decode_with(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    rows: impl FnOnce(&[u8], usize, &[u8], &mut [u8]) -> bool,
+) -> Result<(), Error> {
+    let layout = Layout::of(bc, dst.len())?;
+    let stride = 16 * layout.per;
+    let mut records = vec![0u8; dst.len() / layout.block * stride];
+    if !rows(layout.widths, layout.per, src, &mut records) {
+        return Err(Error("the stream ends early or is corrupt"));
+    }
+    unpack_records(bc, &records, stride, dst, tables)
+}
+
+/// A format's lanes.
+pub struct Layout {
+    /// Symbol bits - 1 of each lane at its full alphabet.
+    pub widths: &'static [u8],
+    /// Symbols a lane gives each block.
+    pub per: usize,
+    /// Bytes of a block.
+    pub block: usize,
+}
+
+impl Layout {
+    /// The lanes of BC number `bc` for an output of `len` bytes.
+    pub fn of(bc: u8, len: usize) -> Result<Layout, Error> {
+        let (widths, per, block): (&'static [u8], usize, usize) = match bc {
+            1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, 8),
+            3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, 16),
+            4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1, 8),
+            5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, 16),
+            6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2, 16),
+            7 => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, 16),
+            _ => return Err(Error("unsupported BC format")),
+        };
+        if len == 0 || !len.is_multiple_of(block) {
+            return Err(Error("destination is not a whole number of blocks"));
+        }
+        Ok(Layout { widths, per, block })
+    }
+}
+
+/// The blocks of `records`, `stride` bytes each.
+fn unpack_records(
+    bc: u8,
+    records: &[u8],
+    stride: usize,
+    dst: &mut [u8],
+    t: &Tables,
+) -> Result<(), Error> {
     let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
-    let t = tables;
+    let out = dst.chunks_exact_mut(if matches!(bc, 1 | 4) { 8 } else { 16 });
     match bc {
         1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
         3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
@@ -288,6 +344,20 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         6 => bc6(records, out, &t.bc6),
         _ => bc7(records, out, t),
     }
+}
+
+/// The lane decoder of [`decode`] with its input order open to the caller:
+/// tests and benches make packed streams with it. Not for decoding.
+#[doc(hidden)]
+pub fn schedule(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    fetch: impl FnMut(usize) -> Option<u8>,
+    records: &mut [u8],
+) -> Result<(), Error> {
+    lanes(t, widths, per, blocks, fetch, records)
 }
 
 // Lanes.
