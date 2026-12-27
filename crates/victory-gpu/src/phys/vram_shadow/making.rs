@@ -9,6 +9,8 @@
 //! 3. the seal is committed once, for all: before it nothing is published and no host byte is changed, and all may still give up;
 //! 4. edges and state of each; the gates open; the windows go in; the seal opens.
 //!
+//! With `VICTORY_SHADOW_COPY` (default) the bytes of all members go in one submission (`together.rs`); without it, or where that has no staging buffer, one after another.
+//!
 //! A member that a CPU touch overtook, or whose copy failed, leaves alone; the others go on. So does one whose turn to be copied comes after `copy_most`: submissions
 //! are held and the GPU has nothing to do while bytes are copied.
 
@@ -17,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
+use victory_vulkan::device_heap::upload_spent;
 
 use super::coherence::{State, poison_bytes, readback_bytes};
 use super::device::with_bytes;
@@ -32,6 +35,15 @@ pub(super) trait Member {
     fn aborted(&self) -> bool;
     /// The bytes into the new place.
     fn fill(&self) -> Result<(), Why>;
+    /// Before a gate is taken: what [`Member::fill_all`] needs for `bytes` in all.
+    fn ready(_bytes: u64) {}
+    /// The bytes of all into their new places at once; a member whose copy would begin after `most` is left for later, and nothing goes on once `stop`. `None`: each by itself.
+    fn fill_all(_members: &[Self], _most: Duration, _stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Result<(), Why>>>
+    where
+        Self: Sized,
+    {
+        None
+    }
     /// The new place is the truth from here; the gate is held.
     fn go_live(&self) -> Result<(), Why>;
     /// Back to where it was; the gate is held.
@@ -64,15 +76,18 @@ pub(super) fn copied() -> (u64, u64) {
     (COPY_BYTES.load(Relaxed), COPY_US.load(Relaxed))
 }
 
-pub(super) fn counts() -> [(&'static str, u64); 3] {
+pub(super) fn counts() -> Vec<(&'static str, u64)> {
     let (bytes, us) = copied();
-    [("copy_bytes", bytes), ("copy_us", us), ("copy_max_us", COPY_MAX_US.load(Relaxed))]
+    let mut all = vec![("copy_bytes", bytes), ("copy_us", us), ("copy_max_us", COPY_MAX_US.load(Relaxed))];
+    all.extend(super::together::counts());
+    all
 }
 
 /// Moves the bytes of `members`, sealed (a submission is held `hold` at most) or not. `idle(gates, seal)`: `gpu_wait::idle_ungated`.
 pub(super) fn settle<M: Member>(members: &[M], sealed: bool, hold: Duration, copy_most: Duration, idle: impl FnOnce(&mut [MutexGuard<'_, State>], &mut dyn FnMut() -> bool) -> bool) -> Settled {
     let ranges: Vec<(u64, u64)> = members.iter().map(Member::range).collect();
     let (first, all) = (ranges.first().map_or(0, |r| r.0), ranges.iter().map(|r| r.1 - r.0).sum());
+    M::ready(all);
     let mark = watch::enter("create", Phase::GpuWait, first, all);
     let mut gates: Vec<MutexGuard<'_, State>> = members.iter().map(|m| m.gate().lock()).collect();
     let mut results: Vec<Result<(), Why>> = members.iter().map(|_| Ok(())).collect();
@@ -91,11 +106,14 @@ pub(super) fn settle<M: Member>(members: &[M], sealed: bool, hold: Duration, cop
     }
     mark.phase(Phase::Fill);
     let (copying, mut copied) = (Instant::now(), 0);
+    let stop = || closed.as_ref().is_some_and(|s| !s.holds());
+    let mut together = if ok && !broke { M::fill_all(members, copy_most, &stop).map(Vec::into_iter) } else { None };
     for (i, m) in members.iter().enumerate() {
-        broke |= closed.as_ref().is_some_and(|s| !s.holds());
+        broke |= stop();
         let r = match () {
             () if broke => break,
             () if !ok => Err(Why::Device("the GPU did not idle in time".into())),
+            () if let Some(all) = together.as_mut() => all.next().unwrap_or(Err(Why::Aborted)),
             () if m.aborted() => Err(Why::Aborted),
             () if copied > 0 && copying.elapsed() > copy_most => Err(Why::Later),
             () => m.fill(),
@@ -160,6 +178,14 @@ impl Member for Arc<Shadow> {
         fill_copy(self)
     }
 
+    fn ready(bytes: u64) {
+        super::together::ready(bytes);
+    }
+
+    fn fill_all(members: &[Self], most: Duration, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Result<(), Why>>> {
+        super::together::fill_all(members, most, stop)
+    }
+
     fn go_live(&self) -> Result<(), Why> {
         // The poison goes over the edges' host copy before the shadow is live and is taken back if a touch wins
         // the race for the state (the host bytes must be exactly the title's when a creation is overtaken).
@@ -212,7 +238,7 @@ impl Member for Arc<Shadow> {
 
 /// How long the copy into VRAM may take (`VICTORY_VRAM_SHADOW_FILL_MS`, default 4000): the gate is held, and
 /// a touch no longer waits for it, but a creation that cannot finish is not worth the GPU idle waits it costs.
-fn fill_limit() -> Duration {
+pub(super) fn fill_limit() -> Duration {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_millis(*V.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_FILL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4000)))
 }
@@ -233,7 +259,14 @@ pub(super) fn bail(sh: &Arc<Shadow>, gate: &mut State, why: Why) -> Why {
 
 /// The range's bytes into VRAM, piece by piece; stops at a touch (`Aborted`) or past [`fill_limit`] (`Slow`).
 fn fill_copy(sh: &Shadow) -> Result<(), Why> {
-    let began = Instant::now();
+    let (began, before) = (Instant::now(), upload_spent());
+    let r = fill_pieces(sh, began);
+    let after = upload_spent();
+    super::together::note_alone(began.elapsed().as_micros() as u64, after.0 - before.0, after.1 - before.1);
+    r
+}
+
+fn fill_pieces(sh: &Shadow, began: Instant) -> Result<(), Why> {
     for s in &sh.segs {
         let mut done = 0;
         while done < s.len {

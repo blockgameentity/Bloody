@@ -103,6 +103,7 @@ mod standing;
 pub(crate) mod steady;
 mod table;
 pub(in crate::phys) mod tiled;
+mod together;
 mod verdict;
 mod watch;
 mod read_back;

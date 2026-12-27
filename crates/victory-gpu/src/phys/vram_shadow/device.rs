@@ -43,7 +43,7 @@ unsafe impl Send for Buf {}
 // SAFETY: as above; every `&self` method only records copies under the queue's lock.
 unsafe impl Sync for Buf {}
 
-fn device() -> Result<&'static victory_vulkan::device::Device, String> {
+pub(super) fn device() -> Result<&'static victory_vulkan::device::Device, String> {
     crate::record::shared().map(|q| q.device()).ok_or_else(|| "no device".to_string())
 }
 
@@ -67,6 +67,11 @@ impl Buf {
     /// Writes `bytes` at `off` in the range.
     pub(super) fn upload(&self, off: u64, bytes: &[u8]) -> Result<(), String> {
         self.heap.upload_on(device()?, Lane::Transfer, self.lead + off, bytes)
+    }
+
+    /// `len` staged bytes at `from`, to `off` in the range (`together.rs`).
+    pub(super) fn put(&self, off: u64, from: u64, len: u64) -> victory_vulkan::scatter::Put<'_> {
+        victory_vulkan::scatter::Put { heap: &self.heap, offset: self.lead + off, from, len }
     }
 
     /// Update disjoint changed bytes without a queue wait per counter.

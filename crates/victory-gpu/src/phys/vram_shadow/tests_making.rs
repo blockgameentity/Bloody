@@ -266,3 +266,66 @@ fn a_submission_that_is_stuck_ahead_of_the_seal_is_not_the_batchs_size() {
     });
     assert!(done.broke && done.held_out);
 }
+
+/// Copied together: no member fills by itself.
+struct Shared(Word);
+
+impl Member for Shared {
+    fn gate(&self) -> &Mutex<State> {
+        self.0.gate()
+    }
+
+    fn range(&self) -> (u64, u64) {
+        self.0.range()
+    }
+
+    fn aborted(&self) -> bool {
+        self.0.aborted()
+    }
+
+    fn fill(&self) -> Result<(), Why> {
+        unreachable!("the shared copy did it")
+    }
+
+    fn fill_all(members: &[Self], _: Duration, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Result<(), Why>>> {
+        assert!(!stop());
+        let fates = [|| Ok(()), || Err(Why::Later), || Err(Why::Device("lost".into())), || Ok(())];
+        Some(members.iter().zip(fates).map(|(m, r)| r().and_then(|()| m.0.fill())).collect())
+    }
+
+    fn go_live(&self) -> Result<(), Why> {
+        self.0.go_live()
+    }
+
+    fn give_up(&self, gate: &mut State, why: Why) -> Why {
+        self.0.give_up(gate, why)
+    }
+
+    fn publish(&self) {
+        self.0.publish();
+    }
+
+    fn is_live(&self) -> bool {
+        self.0.is_live()
+    }
+
+    fn retract(&self) {
+        self.0.retract();
+    }
+
+    fn made(&self) {
+        self.0.made();
+    }
+}
+
+#[test]
+fn what_a_shared_copy_says_of_each_member_is_what_becomes_of_it() {
+    let _serial = crate::test_serial::lock();
+    let words: Vec<Shared> = (0..4).map(|i| Shared(Word::new(i))).collect();
+    let done = settle(&words, true, seal::HOLD, Duration::ZERO, idle);
+    assert!(!done.broke && matches!(done.results[..], [Ok(()), Err(Why::Later), Err(Why::Device(_)), Ok(())]));
+    for (i, w) in words.iter().enumerate() {
+        let live = i == 0 || i == 3;
+        assert_eq!((w.is_live(), w.0.known.load(SeqCst), w.0.vram.load(SeqCst)), (live, live, if live { 100 } else { 0 }), "member {i}");
+    }
+}
