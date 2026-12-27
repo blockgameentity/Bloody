@@ -321,6 +321,8 @@ const KEYED: &[&str] = &[
     "VICTORY_SPIRV_OPT_MIN_KIB",
     // `1`: opt-in compute SPIR-V optimizations (`emitter/compute_opt.rs`).
     "VICTORY_COMPUTE_OPT",
+    // `1`: iterative dominator-tree LCA hoisting and deduplication of pure SPIR-V instructions (`emitter/lca_hoist.rs`).
+    "VICTORY_LCA_HOIST",
     // `1`: guarded `_root` resolves of sibling arms hoisted onto their dominator (`emitter/compute_opt.rs`).
     "VICTORY_RESOLVE_SPECULATE",
     // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).

@@ -153,6 +153,9 @@ mod cast_join;
 pub(crate) mod cfg_simplify;
 pub(crate) mod const_fold_late;
 pub(crate) mod late_gvn;
+pub(crate) mod lca_hoist;
+#[cfg(test)]
+mod tests_lca_hoist;
 pub(crate) mod private_promote;
 pub(crate) mod resolve_hoist;
 mod resolve_hoist_post;
