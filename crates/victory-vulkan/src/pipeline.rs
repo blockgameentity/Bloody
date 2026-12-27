@@ -31,7 +31,7 @@ pub(crate) use layout::title_push_ranges;
 mod sets;
 pub use sets::{Sets, StandIn};
 mod parameters;
-pub use parameters::{PARAMETERS_BYTES, PARAMETERS_SLICES, PARAMETERS_SLICE_BYTES, POINTER_CHECK_SLOT, SLICE_INDEX_SLOT, SLICE_SERIAL_SLOT, SLICE_STAMP_SLOT, last_parameters_offset, last_stamp, parameters_address, read_parameter_slices, read_parameter_span, read_parameters, restore_parameters, write_compute_parameters, write_parameters};
+pub use parameters::{PARAMETERS_BYTES, PARAMETERS_SLICES, PARAMETERS_SLICE_BYTES, POINTER_CHECK_SLOT, SLICE_INDEX_SLOT, SLICE_SERIAL_SLOT, SLICE_STAMP_SLOT, last_parameters_offset, last_stamp, note_reused_parameters, slice_reusable, parameters_address, read_parameter_slices, read_parameter_span, read_parameters, restore_parameters, write_compute_parameters, write_parameters};
 pub(crate) use parameters::parameters_base;
 use parameters::{PARAMETERS, PARAMETERS_ADDRESS, PARAMETERS_COHERENT, cached_flag};
 #[cfg(test)]

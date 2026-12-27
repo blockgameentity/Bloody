@@ -742,6 +742,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **mimalloc's "rss" is not memory (2026-12-26).** On Linux it is its commit counter, which a purge never lowers (w361: 4,351 MiB against 1,445 in smaps). Read `smaps.t<N>.other.mimalloc.{pss_kb,swap_kb}`; every
   smaps class has `swap_kb` now, and PSS alone shrinks when the machine swaps. `VICTORY_MI_STATS=1` or `VICTORY_HEAP_SAMPLE=256` logs `heap-walk split` every 10 s: live, never touched, free inside held
   pages, outside pages, abandoned; `heap-sample` lines carry `res_mib` (what the kernel holds of a site's blocks).
+- **`VICTORY_SLICE_SAME=1` (2026-12-27, off, runtime, no warm; not compiled or tested yet, never loaded):** a flush whose words are those this list's recording last wrote at that bind point keeps the slice (no ring turn,
+  no 1 KiB write-combined copy; `list_record.execute_indirect.flush` was 1.00 ms in w433). How often the words are equal is unknown: read `roots.slice_same.{hit,miss}`; few hits = no use. Off under slice stamping,
+  the mesh probe, the descriptor heap, dumps and the table mirror. `list/roots/slice_same.rs`.
 - **Filled root tables have a small array of their own (2026-12-26, `VICTORY_TABLE_RECENT`, default on, runtime, no warm, CPU-proved only; `=0` = the 96 MiB array).** w335: 16M look-ups of
   tables the title had just filled read four cold lines each to find nothing. Read `list_record.other.root_argument.stamp`, `table_store.recent_evicted` and `table_shared.{hit,fill_hit}` (hits must not
   fall: a lost entry is a stamp made again). `_LOG2` = 15 (32,768 entries). `VICTORY_TABLE_SLOT_SKIP=1` and `VICTORY_TABLE_REFILL_SAME=1` turn it off.

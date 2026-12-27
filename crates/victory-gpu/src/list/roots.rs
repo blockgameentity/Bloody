@@ -42,6 +42,7 @@ fn which(compute: bool) -> usize {
 }
 
 mod set;
+mod slice_same;
 pub(crate) use set::{invalidate_tables_for, refresh_compute_roots, set_constants_for, set_for};
 #[allow(unused_imports)]
 pub(crate) use set::set;
@@ -494,6 +495,7 @@ fn write_slice(
     consts: &ConstantSnapshot,
     precomputed_heap: Option<Option<(u32, u64)>>,
     samplers: u64,
+    key: Option<slice_same::Key>,
 ) -> (u32, u64, u64) {
     stamp_stall::root_phase(Phase::Words);
     let (mut words, heap_dev) = device_words_addrs(addrs, roots, consts, precomputed_heap);
@@ -505,6 +507,17 @@ fn write_slice(
         let _ = w;
     }
     stamp_stall::root_phase(Phase::Slice);
+    let key = key.filter(|_| slice_same::enabled());
+    if let Some(at) = key.and_then(|key| slice_same::find(w, key, &words)) {
+        if compute {
+            COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            victory_vulkan::pipeline::note_reused_parameters(at);
+        }
+        super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
+        stamp_stall::root_phase(Phase::Carry);
+        return (at, heap_dev, sampler_dev);
+    }
     let at = if compute {
         let at = victory_vulkan::pipeline::write_compute_parameters(&words);
         COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
@@ -522,6 +535,9 @@ fn write_slice(
     };
     if crate::frame_dump::jobs::enabled() {
         crate::frame_dump::jobs::record_roots(at, compute, addrs);
+    }
+    if let Some(key) = key {
+        slice_same::wrote(w, key, &words, at);
     }
     super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
     stamp_stall::root_phase(Phase::Carry);
@@ -560,7 +576,8 @@ fn write_and_record_same_last(
 ) -> u32 {
     #[cfg(test)]
     record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id));
-    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id));
+    let key = LAST_LIST.with_borrow(|last| last.as_ref().filter(|l| l.0 == id).map(|(_, meta)| (id, meta.history.recording())));
+    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id), key);
     let updated = LAST_LIST.with(|last| {
         let guard = last.borrow();
         if let Some((k, meta)) = guard.as_ref()
@@ -606,7 +623,8 @@ fn write_and_record(
     let samplers = meta.as_ref().map_or(0, |m| m.samplers());
     #[cfg(test)]
     record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap, samplers);
-    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, samplers);
+    let key = meta.as_ref().map(|m| (id, m.history.recording()));
+    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, samplers, key);
     if let Some(meta) = meta {
         carry::note_cached(at, &meta);
         meta.set_offset(w, at);

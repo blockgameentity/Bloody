@@ -158,6 +158,16 @@ pub fn last_parameters_offset() -> u32 {
     LAST_PARAM_OFFSET.0.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a slice is nothing but its words, the guard table's address among them: no serial stamp and no probe.
+pub fn slice_reusable() -> bool {
+    !stamping() && crate::mesh_probe::address().is_none()
+}
+
+/// A graphics publish kept the slice at `offset` instead of writing one: it is the last published all the same.
+pub fn note_reused_parameters(offset: u32) {
+    LAST_PARAM_OFFSET.0.store(offset, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// [`write_parameters`] for a compute dispatch: a slice of its own that does
 /// not become [`last_parameters_offset`], which graphics binds re-read.
 pub fn write_compute_parameters(words: &[(u32, u64)]) -> u32 {
