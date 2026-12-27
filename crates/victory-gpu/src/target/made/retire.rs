@@ -93,6 +93,7 @@ pub(crate) fn span_of(key: usize) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn retire(key: usize) {
+    crate::list::bake_witness::retiring(key);
     super::super::gpu_detile::wait_if_pending_owner(key);
     crate::hazard::forget(key);
     super::super::depth_twin::unregister_depth_uav_twin(key);
@@ -183,6 +184,7 @@ pub(crate) fn note_bound_storage_slot(key: usize, slot: u32, view_raw: u64) -> b
 
 /// Retires all GPU/target state for a released `Resource` (`Box<Resource>`).
 pub(crate) fn retire_resource(key: usize) {
+    crate::list::bake_witness::released(key);
     retire(key);
     super::super::shown::forget(key);
     super::super::mapped::forget_mapped(key);

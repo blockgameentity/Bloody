@@ -63,6 +63,7 @@ mod heap_transient;
 mod table_census;
 mod table_store;
 pub(crate) mod bake;
+pub(crate) mod bake_witness;
 pub(crate) mod tex_lazy;
 pub(crate) mod views;
 mod write_gen;

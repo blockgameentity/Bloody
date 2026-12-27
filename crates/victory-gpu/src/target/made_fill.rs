@@ -90,6 +90,7 @@ pub(in crate::target) fn filling(
     phys: Option<&PhysKey>,
     is_placed: bool,
 ) -> Fill {
+    crate::list::bake_witness::filling(key, start, start.saturating_add(len), desc);
     if desc.gpu_writable() || !ordered() {
         return Fill { key, token: 0, mapped: None, alone: true };
     }

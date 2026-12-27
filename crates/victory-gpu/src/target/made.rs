@@ -470,15 +470,34 @@ pub(crate) fn prefetch_dirty(key: usize) {
 /// Whether the image for `key` has to be made again: its memory changed
 /// ([`memory_changed`]). Taken: answering yes clears the mark.
 pub(crate) fn stale(key: usize) -> bool {
+    stale_at(key, super::dirty::now_ms())
+}
+
+/// [`stale`] however young the write is: a program is about to read the image that will not ask again.
+pub(super) fn stale_now(key: usize) -> bool {
+    stale_at(key, u64::MAX)
+}
+
+fn stale_at(key: usize, now: u64) -> bool {
     // A mark set during the upload is judged once the upload is over.
     if super::dirty::is_dirty(key) && fill::running(key) {
         return false;
     }
-    let stale = super::dirty::take_at(key, super::dirty::now_ms()) && !same_content(key);
+    let stale = super::dirty::take_at(key, now) && !same_content(key);
     if stale {
         copied::note_stale(key);
     }
     stale
+}
+
+/// Whether an upload into the image of `key` is running.
+pub(super) fn is_filling(key: usize) -> bool {
+    fill::running(key)
+}
+
+/// Whether the memory of `key` is known to hold other bytes than its image was made from.
+pub(super) fn differs(key: usize) -> bool {
+    super::content_hash::enabled() && hash_of_made(key).is_some_and(|(s, e, h)| super::content_hash::unchanged(s, e, h) == Some(false))
 }
 
 /// Whether the memory image `key` was made from still holds the bytes it was made from

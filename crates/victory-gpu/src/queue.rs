@@ -504,6 +504,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     crate::list::bake::before_submit(lists);
     let mut streams = prepare::inject(streams, lists);
     crate::list::map_readback::append(&mut streams);
+    crate::list::bake_witness::later(&mut streams);
     drop(inject_span);
     head.lap(2);
     let plan_span = crate::critspan::SUBMIT_PLAN.span();

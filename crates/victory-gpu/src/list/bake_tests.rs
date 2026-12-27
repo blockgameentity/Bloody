@@ -38,7 +38,7 @@ fn a_list_is_a_bake_until_its_reset_and_only_the_bakes_draws_are_kept() {
 #[test]
 fn numbers_in_a_constant_buffer_name_heap_slots() {
     let heap = (0x1000_0000, 1000, 32);
-    assert_eq!(named_slots(&[70, 3, 0x3f80_0000, 999, 70, 1000], heap), [0x1000_0000 + 70 * 32, 0x1000_0000 + 999 * 32]);
+    assert_eq!(sources::named_slots(&[70, 3, 0x3f80_0000, 999, 70, 1000], heap), [0x1000_0000 + 999 * 32, 0x1000_0000 + 70 * 32]);
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn a_wait_ends_when_ready_or_at_the_limit() {
 #[test]
 fn a_source_that_came_or_changed_after_the_bake_is_named() {
     let w = [VIEW_TAG, 5, 1];
-    let s = |shown, hash| Source { slot: 0, words: w, program: "PS_BakeDecorations_0000", shown, at: 0, hash };
+    let s = |shown, hash| Source { slot: 0, key: 0, placed: true, words: w, program: "PS_BakeDecorations_0000", shown, at: 0, hash };
     assert_eq!(verdict(&s(false, Some(1)), Some((w, 9)), Some(1)), (true, false));
     assert_eq!(verdict(&s(true, Some(1)), Some((w, 9)), Some(2)), (false, true));
     assert_eq!(verdict(&s(true, Some(1)), Some((w, 9)), Some(1)), (false, false));

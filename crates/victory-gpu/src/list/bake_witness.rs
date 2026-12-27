@@ -1,0 +1,390 @@
+//! What the textures a bake made hold, read back from the card: always on, `VICTORY_BAKE_WITNESS=0` = off (runtime, no warm).
+//!
+//! w405: a ped's face is black for seconds, twice, and right in between; no draw was lost. The bake drew nothing, the copy went elsewhere, or
+//! something else is shown. The log tells which:
+//!
+//! - `what="target"`: the render target a `CS_Compress*` read. Zero or flat = the bake itself; look at the `source` lines and `bake.source_old`;
+//! - `what="source"`: a texture the bake may have read is zero on the card;
+//! - `what="copy"`: a level of the compressed texture right behind the copy. Zero with a good target = the compressor or the copy;
+//! - `what="later"`: every level again 1, 5 and 20 s later. Zero with a good copy = overwritten; a level never copied is zero here only;
+//! - `another image shows it`, `its image is retired`, `filled from memory that a baked texture covers`: replaced, by whom, when.
+//!
+//! A read is a few KiB at most (the middle 64x64 texels of a level, or 16x16 texels spread over a target) into a ring made once, looked at
+//! [`AFTER`] later by a thread of its own; nothing waits for the card. Only submissions with a bake, and one look at a clock for the others.
+//! Counters `bake_witness.*`; `zero`, `replaced` and `covered` must be 0.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
+use victory_vulkan::copy_memory::{ImageToBuffer, Staging, grid_stride};
+use victory_vulkan::stream::{Command, Stream, handles};
+
+use super::This;
+use crate::target::freshen::{Shown, shown};
+
+const AFTER: Duration = Duration::from_secs(3);
+/// When a baked texture is read again.
+const LOOKS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(20)];
+const PIECE: usize = 4096;
+const PIECES: usize = 1024;
+/// Textures read again in one submission, textures watched, lines a kind.
+const AT_ONCE: usize = 4;
+const WATCHED: usize = 512;
+const LINES: u64 = 300;
+const UNREAD: u8 = 0xA5;
+
+macro_rules! tallies {
+    ($($name:ident),*) => {
+        #[allow(non_upper_case_globals)]
+        mod tally { $(pub(super) static $name: super::AtomicU64 = super::AtomicU64::new(0);)* }
+        fn fields(out: &mut Vec<(String, u64)>) {
+            $(out.push((concat!("bake_witness.", stringify!($name)).to_owned(), tally::$name.load(Relaxed)));)*
+        }
+    };
+}
+// textures: watched. reads: looked at. zero, flat: of a copy, a target or a later look. source_zero: of a source. unread: the copy never ran.
+// full: no room for a read.
+tallies!(textures, reads, zero, flat, source_zero, unread, full, replaced, retired, covered);
+
+fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BAKE_WITNESS").is_none_or(|v| v != "0");
+        if on {
+            crate::counters::register_provider(fields);
+        }
+        on
+    })
+}
+
+/// A compressed texture a bake was copied into.
+struct Baked {
+    key: usize,
+    memory: (u64, u64),
+    image: u64,
+    program: &'static str,
+    frame: u64,
+    copied: Instant,
+    looks: usize,
+    /// Levels copied into.
+    levels: u32,
+}
+
+static BAKED: Mutex<Vec<Baked>> = Mutex::new(Vec::new());
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// When [`later`] has something to do, ms of [`clock`].
+static NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Sources to read behind the submission being made.
+static SOURCES: Mutex<(Vec<(usize, &'static str)>, Option<FxHashSet<(usize, u64)>>)> = Mutex::new((Vec::new(), None));
+
+fn clock() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+struct Read {
+    piece: usize,
+    len: usize,
+    block: usize,
+    what: &'static str,
+    program: &'static str,
+    key: usize,
+    level: u32,
+    shown: Shown,
+    frame: u64,
+    at: Instant,
+}
+
+struct Ring {
+    staging: Staging,
+    base: usize,
+    free: Vec<usize>,
+    reads: Vec<Read>,
+}
+
+static RING: Mutex<Option<Option<Ring>>> = Mutex::new(None);
+
+impl Ring {
+    fn new() -> Option<Ring> {
+        let staging = Staging::new(crate::record::shared()?.device(), (PIECE * PIECES) as u64).ok()?;
+        let base = staging.zeroed()?.as_ptr() as usize;
+        std::thread::Builder::new().name("bake-witness".into()).spawn(|| {
+            crate::host_os::lowest_priority();
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                look();
+            }
+        }).ok()?;
+        Some(Ring { staging, base, free: (0..PIECES).collect(), reads: Vec::new() })
+    }
+
+    fn piece(&mut self, i: usize) -> &mut [u8] {
+        // SAFETY: the mapping lives as long as `staging` and holds `PIECES` pieces. A piece is touched before its copy is recorded and
+        // `AFTER` later; a copy still running then would spoil a line of the log, no memory of anyone.
+        unsafe { std::slice::from_raw_parts_mut((self.base + i * PIECE) as *mut u8, PIECE) }
+    }
+}
+
+/// The part of level `level` of `s` that is read: the command's rectangle `(offset, extent, grid)`, its bytes and those of a block.
+fn part(s: &Shown, level: u32) -> Option<((u32, u32), (u32, u32), (u32, u32), usize, usize)> {
+    let format = handles::format(s.format);
+    if victory_vulkan::format::aspect(format) != ash::vk::ImageAspectFlags::COLOR || level >= s.mips {
+        return None;
+    }
+    let (bx, by, bytes) = victory_vulkan::footprint::block_size(format)?;
+    let (bx, by) = (bx as u32, by as u32);
+    let (w, h) = ((s.size.0 >> level).max(1), (s.size.1 >> level).max(1));
+    if (bx, by) == (1, 1) && w >= 16 && h >= 16 {
+        let stride = grid_stride(format) as usize;
+        return Some(((0, 0), (w, h), (16, 16), 256 * stride, stride)).filter(|p| p.3 <= PIECE);
+    }
+    let most = if (bx, by) == (1, 1) { 16 } else { 64 };
+    let (ew, eh) = (w.min(most), h.min(most));
+    let middle = |size: u32, part: u32, block: u32| (size - part) / 2 / block * block;
+    let len = ew.div_ceil(bx) as usize * eh.div_ceil(by) as usize * bytes as usize;
+    Some(((middle(w, ew, bx), middle(h, eh, by)), (ew, eh), (0, 0), len, bytes as usize)).filter(|p| p.3 <= PIECE)
+}
+
+/// Reads level `level` of the image `s` of `key` at the end of `stream` as it is now.
+fn read(stream: &mut Stream, key: usize, s: Shown, level: u32, what: &'static str, program: &'static str) {
+    let Some((offset, extent, grid, len, block)) = part(&s, level) else { return };
+    let mut ring = RING.lock();
+    let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return };
+    let Some(piece) = ring.free.pop() else {
+        tally::full.fetch_add(1, Relaxed);
+        return;
+    };
+    ring.piece(piece).fill(UNREAD);
+    let copy = ImageToBuffer::rect(handles::image(s.image), handles::format(s.format), extent, ring.staging.buffer(), (piece * PIECE) as u64)
+        .sub(level, 0)
+        .at(offset.0, offset.1)
+        .grid(grid.0, grid.1);
+    stream.push(Command::CopyImageToBuffer(copy));
+    ring.reads.push(Read { piece, len, block, what, program, key, level, shown: s, frame: crate::frame::current(), at: Instant::now() });
+}
+
+/// A copy into level `level` of texture `to` (memory `memory`) was just recorded into `list`.
+pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level: u32) {
+    if !on() || (COUNT.load(Relaxed) == 0 && !super::bake::is_one(list)) {
+        return;
+    }
+    let (key, from) = (to as usize, from as usize);
+    let program = match super::bake::last(list) {
+        Some((program, _)) => program,
+        // A level taken over from a baked texture into its next version.
+        None if BAKED.lock().iter().any(|b| b.key == from || b.key == key) => "a copy of a baked texture",
+        None => return,
+    };
+    let Some(s) = shown(key) else { return };
+    let block = victory_vulkan::footprint::block_size(handles::format(s.format));
+    if block.is_none_or(|b| (b.0, b.1) == (1, 1)) {
+        return;
+    }
+    let targets = if level == 0 { super::bake::compressed(list) } else { Vec::new() };
+    let Some(mut recorded) = super::vulkan(list) else { return };
+    let stream = recorded.stream_mut();
+    read(stream, key, s, level, "copy", program);
+    for target in targets {
+        if let Some(t) = shown(target) {
+            read(stream, target, t, 0, "target", program);
+        }
+    }
+    drop(recorded);
+    let now = Instant::now();
+    let mut baked = BAKED.lock();
+    if let Some(b) = baked.iter_mut().find(|b| b.key == key) {
+        let again = b.looks != 0 || b.image != s.image;
+        (b.image, b.memory, b.program, b.copied, b.looks) = (s.image, memory, program, now, 0);
+        b.levels = if again { 1 << level } else { b.levels | 1 << level };
+        if again {
+            b.frame = crate::frame::current();
+        }
+    } else if baked.len() < WATCHED {
+        let frame = crate::frame::current();
+        baked.push(Baked { key, memory, image: s.image, program, frame, copied: now, looks: 0, levels: 1 << level });
+        COUNT.store(baked.len(), Release);
+        if tally::textures.fetch_add(1, Relaxed) < LINES {
+            tracing::info!(
+                key = format_args!("{key:#x}"), memory = format_args!("{:#x}..{:#x}", memory.0, memory.1), frame, program, image = ?s,
+                from = format_args!("{from:#x}"), "a baked texture"
+            );
+        }
+    }
+    NEXT.fetch_min(clock() + LOOKS[0].as_millis() as u64, Relaxed);
+}
+
+/// The textures the bake about to be submitted may read.
+pub(super) fn sources(keys: impl Iterator<Item = (usize, &'static str)>) {
+    if on() {
+        SOURCES.lock().0.extend(keys);
+    }
+}
+
+/// On every submission's streams, after their passes are recorded: the sources of its bake, and the baked textures that are due.
+pub(crate) fn later(streams: &mut [Stream]) {
+    if !on() {
+        return;
+    }
+    let due = NEXT.load(Relaxed) <= clock();
+    let Some(stream) = streams.last_mut() else { return };
+    if let Some(mut held) = SOURCES.try_lock()
+        && !held.0.is_empty()
+    {
+        let keys = std::mem::take(&mut held.0);
+        let seen = held.1.get_or_insert_default();
+        let new: Vec<_> = keys.into_iter().filter_map(|(k, p)| shown(k).map(|s| (k, p, s))).filter(|(k, _, s)| seen.insert((*k, s.image))).collect();
+        drop(held);
+        new.into_iter().for_each(|(k, p, s)| read(stream, k, s, 0, "source", p));
+    }
+    if !due {
+        return;
+    }
+    let mut ready = Vec::new();
+    let mut next = u64::MAX;
+    for b in BAKED.lock().iter_mut() {
+        let Some(at) = LOOKS.get(b.looks) else { continue };
+        let left = at.saturating_sub(b.copied.elapsed());
+        if left.is_zero() && ready.len() < AT_ONCE {
+            b.looks += 1;
+            ready.push((b.key, b.memory.0 as usize, b.image, b.program, b.frame, b.levels));
+        }
+        if let Some(at) = LOOKS.get(b.looks) {
+            next = next.min(clock() + at.saturating_sub(b.copied.elapsed()).as_millis() as u64);
+        }
+    }
+    NEXT.store(next, Relaxed);
+    for (key, at, image, program, baked, levels) in ready {
+        let now = shown(key);
+        let of_memory = (at != key).then(|| shown(at)).flatten();
+        if now.is_none_or(|s| s.image != image) || of_memory.is_some_and(|s| s.image != image) {
+            if tally::replaced.fetch_add(1, Relaxed) < LINES {
+                tracing::warn!(
+                    key = format_args!("{key:#x}"), memory = format_args!("{at:#x}"), baked, frame = crate::frame::current(), program,
+                    was = format_args!("{image:#x}"), ?now, ?of_memory, "a baked texture: another image shows it"
+                );
+            }
+        }
+        let Some(s) = now else { continue };
+        tracing::debug!(key = format_args!("{key:#x}"), levels = format_args!("{levels:#b}"), ?s, "a baked texture is read again");
+        (0..s.mips).for_each(|level| read(stream, key, s, level, "later", program));
+    }
+}
+
+/// The image of `key` is being retired.
+#[inline]
+pub(crate) fn retiring(key: usize) {
+    if COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let Some((image, baked)) = BAKED.lock().iter().find(|b| b.key == key).map(|b| (b.image, b.frame)) else { return };
+    if tally::retired.fetch_add(1, Relaxed) < 32 {
+        tracing::warn!(
+            key = format_args!("{key:#x}"), image = format_args!("{image:#x}"), baked, frame = crate::frame::current(),
+            by = %std::backtrace::Backtrace::force_capture(), "a baked texture: its image is retired"
+        );
+    }
+}
+
+/// The title released resource `key`.
+pub(crate) fn released(key: usize) {
+    if COUNT.load(Acquire) != 0 {
+        let mut baked = BAKED.lock();
+        baked.retain(|b| b.key != key);
+        COUNT.store(baked.len(), Release);
+    }
+}
+
+/// The image of `key` is about to be filled from title memory `start..end`.
+#[inline]
+pub(crate) fn filling(key: usize, start: u64, end: u64, desc: &crate::resource::ResourceDesc) {
+    if COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let over = covered(&BAKED.lock(), start, end);
+    let Some((baked, memory, frame)) = over else { return };
+    if tally::covered.fetch_add(1, Relaxed) < LINES {
+        tracing::warn!(
+            key = format_args!("{key:#x}"), memory = format_args!("{start:#x}..{end:#x}"), frame = crate::frame::current(), desc = ?desc,
+            baked = format_args!("{baked:#x}"), its_memory = format_args!("{:#x}..{:#x}", memory.0, memory.1), its_frame = frame,
+            "an image is filled from memory that a baked texture covers: the bake is not there"
+        );
+    }
+}
+
+fn covered(baked: &[Baked], start: u64, end: u64) -> Option<(usize, (u64, u64), u64)> {
+    baked.iter().find(|b| b.memory.0 < end && start < b.memory.1).map(|b| (b.key, b.memory, b.frame))
+}
+
+/// What a read brought.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    Unread,
+    Zero,
+    /// Sixteen blocks and more, 99 of 100 the same.
+    Flat,
+    Picture,
+}
+
+fn judge(bytes: &[u8], block: usize) -> (Held, Vec<u8>) {
+    let mut blocks: Vec<&[u8]> = bytes.chunks_exact(block).collect();
+    let n = blocks.len();
+    blocks.sort_unstable();
+    let common = blocks.chunk_by(|a, b| a == b).max_by_key(|c| c.len()).map_or((0, &[][..]), |c| (c.len(), c[0]));
+    let held = if bytes.iter().all(|&b| b == UNREAD) {
+        Held::Unread
+    } else if bytes.iter().all(|&b| b == 0) {
+        Held::Zero
+    } else if n >= 16 && common.0 * 100 >= n * 99 {
+        Held::Flat
+    } else {
+        Held::Picture
+    };
+    (held, common.1.to_vec())
+}
+
+/// Judges the reads whose copy is over.
+fn look() {
+    let mut out = Vec::new();
+    {
+        let mut ring = RING.lock();
+        let Some(Some(ring)) = ring.as_mut() else { return };
+        let (due, rest) = std::mem::take(&mut ring.reads).into_iter().partition::<Vec<_>, _>(|r| r.at.elapsed() >= AFTER);
+        ring.reads = rest;
+        for r in due {
+            let verdict = judge(&ring.piece(r.piece)[..r.len], r.block);
+            ring.free.push(r.piece);
+            out.push((r, verdict));
+        }
+    }
+    for (r, (held, common)) in out {
+        tally::reads.fetch_add(1, Relaxed);
+        let source = r.what == "source";
+        let n = match held {
+            Held::Unread => &tally::unread,
+            Held::Zero if source => &tally::source_zero,
+            Held::Zero => &tally::zero,
+            Held::Flat if !source => &tally::flat,
+            _ => {
+                // One good line a texture and look, to set the bad ones against.
+                static GOOD: AtomicU64 = AtomicU64::new(0);
+                if r.level == 0 && !source && GOOD.fetch_add(1, Relaxed) < 2 * LINES {
+                    tracing::info!(what = r.what, key = format_args!("{:#x}", r.key), frame = r.frame, program = r.program, "a baked texture holds a picture");
+                }
+                continue;
+            }
+        };
+        if n.fetch_add(1, Relaxed) < LINES {
+            tracing::warn!(
+                what = r.what, ?held, key = format_args!("{:#x}", r.key), level = r.level, frame = r.frame, program = r.program, image = ?r.shown,
+                common = format_args!("{common:02x?}"), "a baked texture holds no picture"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "bake_witness_tests.rs"]
+mod tests;

@@ -137,6 +137,8 @@ pub(super) fn texture_to_texture(
     recorded.stream_mut().push(Command::CopyImageRegion(region));
     drop(recorded);
     crate::target::gpu_writes_image(dst.resource as usize);
+    let memory = (dst_ptr as u64, dst_ptr as u64 + crate::resource::texture_layout(&dst_desc).map_or(0, |l| l.size));
+    super::bake_witness::copied(list, dst.resource, memory, src.resource, d_mip);
     if first_seen_pair(from_format, to_format) {
         tracing::info!(
             source = crate::resource::summary(src.resource),

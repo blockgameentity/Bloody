@@ -132,6 +132,7 @@ pub(crate) use inplace::{
 };
 mod content_hash;
 mod dirty;
+pub(crate) mod freshen;
 /// Benches: marks `keys` dirty / forgets them, and picks the filter mode (`dirty::TEST_MODE`).
 #[cfg(test)]
 pub(crate) mod dirty_bench {

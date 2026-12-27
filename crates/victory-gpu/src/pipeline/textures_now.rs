@@ -59,3 +59,19 @@ pub(super) fn placed_slot_now(addr: u64, desc: &ResourceDesc, first: u32, plane:
         .filter(|e| e.3.current(addr as usize) && e.4.phys_signature() == desc.phys_signature())
         .map(|e| e.3.slot)
 }
+
+/// Writes the placed image at `addr` again from its memory, in place; `false`: it could not and the image is given up.
+pub(crate) fn remake_placed_now(addr: u64, desc: &ResourceDesc) -> bool {
+    let key = addr as usize;
+    let before = placed_volatile::before(addr, desc);
+    crate::target::mark_remake_pending(key);
+    if let Some(_running) = crate::target::take_remake_pending(key)
+        && let Some(recorder) = crate::record::shared()
+        && crate::target::remake_in_place(recorder.device(), key, addr, desc, 0, 0, true)
+    {
+        placed_volatile::made(addr, desc, &before, true);
+        return true;
+    }
+    give_up_image(addr, before.seen);
+    false
+}

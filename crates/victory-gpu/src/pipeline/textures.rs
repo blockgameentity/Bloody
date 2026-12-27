@@ -18,7 +18,7 @@ use victory_vulkan::view_shape::ViewShape;
 #[path = "texture_slots.rs"]
 pub(super) mod slots;
 #[path = "textures_now.rs"]
-mod now;
+pub(super) mod now;
 use now::{give_up_image, placed_slot_now, view_of_memory_now};
 
 /// Set 1 is split in two disjoint ranges: ordinary textures take `1..PLACED_BASE`,

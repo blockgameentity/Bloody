@@ -11,7 +11,11 @@
 //! far, then for the images of the bake's sources (they go to the front of `tex-make`; every owed image if no source was found), then for
 //! images another thread is making. Waits that brought nothing end the waiting after [`BUDGET`].
 //!
-//! **What tells.** Each source is looked at again [`LATER`] after the submission. `bake.source_late`: it was a stand-in at the bake and is an
+//! Then a source whose image is older than its memory is made again at once (`bake_sources::refresh`): a marked image waits for its next bind,
+//! and one read by heap index has none.
+//!
+//! **What tells.** `bake.source_old`: such sources; `bake.source_unreported`: those of them no write was reported for; `bake.capped`: bakes with
+//! more candidates than are looked at. The first [`AGAIN`] sources are looked at again [`LATER`] after the submission. `bake.source_late`: it was a stand-in at the bake and is an
 //! image now, so the bake was wrong. `bake.source_rewritten`: its memory changed after the bake. Both are logged with program and slot, both
 //! must be 0. Sources are found by reading the views and constant buffers of the bake's root tables: an unrelated number there may name an
 //! unrelated texture, so `rewritten` is a lead, not a proof. Counters `bake.*`.
@@ -26,7 +30,10 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::This;
-use crate::descriptor::View;
+
+#[path = "bake_sources.rs"]
+mod sources;
+use sources::read_words;
 
 const DEFAULT_MS: u64 = 500;
 const MOST_MS: u64 = 2_000;
@@ -34,9 +41,11 @@ const MOST_MS: u64 = 2_000;
 const BUDGET: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_micros(200);
 const LATER: Duration = Duration::from_secs(2);
-/// Draws kept a list, sources a submission, submissions waiting for their second look.
+/// Draws kept a list, sources a submission (and those of them looked at again later), submissions waiting for their second look.
 const DRAWS: usize = 64;
-const SOURCES: usize = 256;
+const SOURCES: usize = 2048;
+const AGAIN: usize = 256;
+const WITNESSED: usize = 24;
 const CHECKS: usize = 256;
 /// Slots of a root table and bytes of a buffer looked at.
 const SLOTS: u64 = 16;
@@ -79,7 +88,7 @@ macro_rules! tallies {
 }
 // submissions: with a bake. waited, wait_us, longest_us: those that waited. expired: ended by the limit. sources: found. stand_in: still
 // without an image after the wait.
-tallies!(submissions, waited, wait_us, longest_us, expired, expired_us, sources, stand_in, source_late, source_rewritten, checked);
+tallies!(submissions, waited, wait_us, longest_us, expired, expired_us, sources, stand_in, source_late, source_rewritten, checked, source_old, source_unreported, capped);
 
 /// One draw of a bake: its program and root tables.
 #[derive(Clone)]
@@ -135,6 +144,22 @@ pub(super) fn work(list: This, compute: bool) {
     }
 }
 
+/// Whether `list` bound a bake since its reset.
+pub(super) fn is_one(list: This) -> bool {
+    LIVE.load(Acquire) != 0 && LISTS.lock().as_ref().is_some_and(|l| l.contains_key(&(list as usize)))
+}
+
+/// The last draw or dispatch of a bake in `list`, and how many there were.
+pub(super) fn last(list: This) -> Option<(&'static str, usize)> {
+    LISTS.lock().as_ref()?.get(&(list as usize)).and_then(|w| Some((w.last()?.program, w.len())))
+}
+
+/// The keys of the textures the last `CS_Compress*` of `list` reads.
+pub(super) fn compressed(list: This) -> Vec<usize> {
+    let work = LISTS.lock().as_ref().and_then(|l| l.get(&(list as usize))?.iter().rfind(|w| w.program.contains("CS_Compress")).cloned());
+    work.map_or_else(Vec::new, |w| sources::in_tables(&w))
+}
+
 /// The list was reset.
 #[inline]
 pub(super) fn forget(list: This) {
@@ -152,77 +177,15 @@ pub(super) fn forget(list: This) {
 /// A texture a bake may read.
 struct Source {
     slot: u64,
+    /// Its image's key, and whether that is its address.
+    key: usize,
+    placed: bool,
     words: [u32; 3],
     program: &'static str,
     /// It had an image when the submission went on.
     shown: bool,
     at: u64,
     hash: Option<u64>,
-}
-
-/// The title memory of the texture that the record `words` views for reading; `None` for a buffer, a UAV or no view.
-fn texture_of(words: [u32; 3]) -> Option<u64> {
-    // Pinned: the title may release a resource while this thread looks.
-    let (view, _, held) = crate::descriptor::live::pinned_view_of_record(words)?;
-    match view {
-        View::Placed(false, res, view) if res[0] != 1 => Some(u64::from(view[10]) | (u64::from(view[11]) << 32)),
-        View::Shader(..) => held?.texture_memory().map(|(at, _)| at as u64),
-        _ => None,
-    }
-}
-
-fn read_words(at: u64, bytes: usize) -> Vec<u32> {
-    let mut buf = vec![0u8; bytes & !3];
-    if at < 0x10000 || !crate::host_os::read_own_memory(at, &mut buf) {
-        return Vec::new();
-    }
-    buf.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
-}
-
-/// The slots of `numbers` that name a heap record, each once.
-fn named_slots(numbers: &[u32], (start, count, step): (u64, u32, u64)) -> Vec<u64> {
-    let mut out: Vec<u64> = numbers.iter().filter(|&&n| n >= FIRST_INDEX && n < count).map(|&n| start + u64::from(n) * step).collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-fn sources_of(works: &[Work]) -> Vec<Source> {
-    let heap = super::heap_roots::geometry();
-    let mut out: Vec<Source> = Vec::new();
-    let mut read: Vec<u64> = Vec::new();
-    for w in works {
-        for &(_, table) in &w.roots {
-            for (i, r) in read_words(table, (SLOTS * 32) as usize).chunks_exact(8).enumerate() {
-                if r[0] != VIEW_TAG {
-                    continue;
-                }
-                let slot = table + i as u64 * 32;
-                add(&mut out, slot, [r[0], r[1], r[2]], w.program);
-                let (Some(heap), Some((at, len))) = (heap, super::heap_roots::heap_stamp::buffer_range(slot)) else { continue };
-                if read.contains(&at) {
-                    continue;
-                }
-                read.push(at);
-                for slot in named_slots(&read_words(at, (len as usize).min(BYTES)), heap) {
-                    let r = read_words(slot, 12);
-                    if let [VIEW_TAG, i, g] = r[..] {
-                        add(&mut out, slot, [VIEW_TAG, i, g], w.program);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn add(out: &mut Vec<Source>, slot: u64, words: [u32; 3], program: &'static str) {
-    if out.len() < SOURCES
-        && !out.iter().any(|s| s.slot == slot)
-        && let Some(at) = texture_of(words)
-    {
-        out.push(Source { slot, words, program, shown: false, at, hash: None });
-    }
 }
 
 /// The record at `slot` and the texture word its stamp left.
@@ -277,12 +240,13 @@ pub(crate) fn before_submit(lists: &[This]) {
     let deadline = if spent { began } else { began + limit() };
     let mark = super::heap_roots::settle::mark();
     let stamped = until(deadline, || mark.settled());
-    let mut sources = sources_of(&works);
+    let mut sources = sources::sources_of(&works);
     let slots: Vec<u64> = if sources.is_empty() { super::tex_lazy::first::all() } else { sources.iter().map(|s| s.slot).collect() };
     let owed = super::tex_lazy::first::first(&slots);
     let made = owed == 0 || until(deadline, || super::tex_lazy::first::left(&slots) == 0);
     let makers = crate::target::prep::makers();
     let uploaded = makers.is_empty() || until(deadline, || !crate::target::prep::still_making(&makers));
+    let old = sources::refresh(&mut sources, deadline);
     let us = began.elapsed().as_micros() as u64;
     let ok = stamped && made && uploaded;
     if us >= 100 {
@@ -294,22 +258,27 @@ pub(crate) fn before_submit(lists: &[This]) {
         tally::expired.fetch_add(1, Relaxed);
         tally::expired_us.fetch_add(us, Relaxed);
     }
-    for s in &mut sources {
+    if sources.len() >= SOURCES {
+        tally::capped.fetch_add(1, Relaxed);
+    }
+    for (i, s) in sources.iter_mut().enumerate() {
         s.shown = look(s.slot).is_some_and(|(words, tex)| words == s.words && tex != 0);
-        s.hash = memory_hash(s.at);
+        s.hash = (i < AGAIN).then(|| memory_hash(s.at)).flatten();
     }
     let stand_ins = sources.iter().filter(|s| !s.shown).count();
     tally::sources.fetch_add(sources.len() as u64, Relaxed);
     tally::stand_in.fetch_add(stand_ins as u64, Relaxed);
     let n = tally::submissions.load(Relaxed);
-    if n <= LOGGED || !ok || n.is_power_of_two() {
+    if n <= LOGGED || !ok || old != 0 || n.is_power_of_two() {
         let mut programs: Vec<&str> = works.iter().map(|w| w.program).collect();
         programs.dedup();
         tracing::info!(
-            n, frame = crate::frame::current(), ?programs, sources = sources.len(), stand_ins, owed, makers = makers.len(), us, stamped, made,
+            n, frame = crate::frame::current(), ?programs, sources = sources.len(), stand_ins, old, owed, makers = makers.len(), us, stamped, made,
             uploaded, "a bake is submitted"
         );
     }
+    super::bake_witness::sources(sources.iter().take(WITNESSED).map(|s| (s.key, s.program)));
+    sources.truncate(AGAIN);
     check_later(sources);
 }
 
