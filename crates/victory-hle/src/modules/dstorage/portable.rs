@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use crate::{HleModule, hle_export};
 
+#[path = "portable_direct.rs"]
+mod direct;
 #[path = "portable_exec.rs"]
 mod exec;
 #[path = "inflate_cache.rs"]
@@ -146,11 +148,13 @@ extern "win64" fn open_file(
     match std::fs::File::open(&host_path) {
         Ok(file) => {
             tracing::info!(path = %path_text, host = %host_path.display(), "dstorage: file opened");
+            let direct = direct::open_if_enabled(&host_path, &file);
             let obj = Instance::create(
                 queue::file_vtable(),
                 DStorageFile {
                     file,
                     path: path_text,
+                    direct,
                 },
             );
             unsafe { out.write(obj) };

@@ -335,7 +335,11 @@ fn image_or_reuse(
         return None;
     }
     let (phys_info, precomputed) = if !TARGETS.contains(key) && crate::resource::at_title_address(resource) {
+        // The memory it lies in is the title's format's, not the stand-in's.
+        let mut console_mip0 = 0;
         let pre = desc.vulkan_image().ok().map(|mut d| {
+            console_mip0 = victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth)
+                .unwrap_or(0);
             stand_in::apply(device, desc, &mut d);
             let mip0 = victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth)
                 .unwrap_or(0);
@@ -343,7 +347,7 @@ fn image_or_reuse(
         });
         let info = pre
             .as_ref()
-            .and_then(|(_, mip0)| resolve_phys_key(resource, desc, *mip0));
+            .and_then(|_| resolve_phys_key(resource, desc, console_mip0));
         (info, pre)
     } else {
         (None, None)

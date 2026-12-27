@@ -197,16 +197,22 @@ pub fn request(unordered: bool, view: &[u32]) -> Request {
     }
 }
 
+/// Whether the SRV `ViewDimension` `dimension` has a `MostDetailedMip` in word 4 and a `MipLevels` in word 5: every
+/// texture view but the multisampled ones (D3D12 lays all of them out alike).
+pub fn has_mips(dimension: u32) -> bool {
+    matches!(dimension, 2..=5 | 8..=10)
+}
+
 /// The levels a D3D12 SRV description limits its view to, for [`ViewShape::with_mips`]: `0` for a UAV, for a view
-/// that reaches the last of the image's `mips` levels, and for a buffer or 3D view; for one
-/// with layers (array, cube) only when `layered`. Word 4 is `MostDetailedMip`, word 5 `MipLevels` (all ones = to the end).
+/// that reaches the last of the image's `mips` levels, and for a buffer or multisampled view; for any non-2D mipped
+/// view (1D, 3D, array, cube) only when `layered`. Word 4 is `MostDetailedMip`, word 5 `MipLevels` (all ones = to the end).
 ///
 /// The console's descriptor holds the last level, so a sample past it reads that one. The title's mip generator
 /// (`CS_Texture2DMipmap*`) counts on it: it views one level and passes that level's number in the *image* as LOD.
 pub fn requested_mips(unordered: bool, view: &[u32], mips: u32, layered: bool) -> u32 {
     match *view {
         [_, dimension, _, _, first, count, ..]
-            if !unordered && (dimension == 4 || layered && matches!(dimension, 3 | 5 | 9 | 10)) && count != 0 && first.saturating_add(count) < mips => count,
+            if !unordered && (dimension == 4 || layered && has_mips(dimension)) && count != 0 && first.saturating_add(count) < mips => count,
         _ => 0,
     }
 }

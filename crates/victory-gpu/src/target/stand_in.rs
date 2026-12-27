@@ -9,7 +9,8 @@
 //!
 //! Only a texture object with the unordered-access flag gets one, and only when the device refuses
 //! its own format. Its texels are not laid out as the title's: it is never filled from title memory
-//! (it starts as zeros), and a copy to or from a 16-bit texture is refused like any size mismatch.
+//! (it starts as zeros). A copy to or from a 16-bit texture is refused:
+//! `copy_placed` by `size_compatible`, `copy_images` by `copy_image_formats_compatible`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -117,6 +118,10 @@ mod tests {
     #[test]
     fn only_the_wider_format_counts_as_a_stand_in() {
         assert!(stands_in(86, vk::Format::R8G8B8A8_UNORM));
+        assert!(stands_in(115, vk::Format::R8G8B8A8_UNORM));
+        assert!(stands_in(67, vk::Format::R16G16B16A16_SFLOAT));
+        assert_ne!(own(86), vk::Format::R8G8B8A8_UNORM);
+        assert_ne!(own(67), vk::Format::R16G16B16A16_SFLOAT);
         assert!(!stands_in(86, own(86)));
         assert!(!stands_in(28, vk::Format::R8G8B8A8_UNORM), "its own format");
     }

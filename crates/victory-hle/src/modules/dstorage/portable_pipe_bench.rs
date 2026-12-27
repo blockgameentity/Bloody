@@ -86,7 +86,7 @@ fn packs() -> (Vec<*mut c_void>, Vec<Chunk>, Option<Pack>) {
     });
     let (mut files, mut chunks) = (Vec::new(), Vec::new());
     for (file, found) in found {
-        files.push(Instance::create(file_vtable(), DStorageFile { file, path: String::new() }));
+        files.push(Instance::create(file_vtable(), DStorageFile { file, path: String::new(), direct: None }));
         chunks.extend(found);
     }
     (files, chunks, None)

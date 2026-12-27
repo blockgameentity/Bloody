@@ -34,6 +34,7 @@ fn file_vtable_drops_dstorage_file_cleanly() {
         DStorageFile {
             file,
             path: "test-file-path-longer-than-sso".to_owned(),
+            direct: None,
         },
     );
     let obj_addr = obj as usize;
@@ -114,6 +115,7 @@ fn fused_multi_status_submit_preserves_per_span_errors_and_data() {
         DStorageFile {
             file: tmp.reopen().expect("reopen"),
             path: "fused-test.bin".to_owned(),
+            direct: None,
         },
     );
     let status_obj = Instance::create(

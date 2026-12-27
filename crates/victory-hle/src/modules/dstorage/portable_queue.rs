@@ -87,6 +87,7 @@ pub extern "win64" fn release_instance<T>(this: *mut Instance<T>) -> u32 {
 pub struct DStorageFile {
     pub file: std::fs::File,
     pub path: String,
+    pub direct: Option<super::direct::DirectFile>,
 }
 
 impl DStorageFile {

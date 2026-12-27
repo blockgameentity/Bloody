@@ -194,7 +194,7 @@ fn refuse(reason: RefuseReason, key: usize, view_dxgi: u32, shape: ViewShape, fi
 
 #[cold]
 fn init_depth_arrays(slot: &std::sync::atomic::AtomicU8) -> bool {
-    let on = std::env::var("VICTORY_DEPTH_ARRAY_TWIN").is_ok_and(|v| v == "1");
+    let on = std::env::var_os("VICTORY_DEPTH_ARRAY_TWIN").is_none_or(|v| v != "0");
     slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
     on
 }

@@ -180,6 +180,7 @@ pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result
         let ms = |c: &AlignedU64| c.0.load(Ordering::Relaxed) / 1_000_000;
         let mib = |c: &AlignedU64| c.0.load(Ordering::Relaxed) >> 20;
         let l = super::latency::totals();
+        let (direct_reads, direct_bytes, direct_fallback_reads, direct_fallback_bytes) = super::direct::totals();
         tracing::info!(
             reads = total,
             failed,
@@ -198,6 +199,10 @@ pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result
             async_drain_ms = ms(&ASYNC_DRAIN_NS),
             in_mib = mib(&BYTES_IN),
             out_mib = mib(&BYTES_OUT),
+            direct_mib = direct_bytes >> 20,
+            direct_fallback_mib = direct_fallback_bytes >> 20,
+            direct_reads,
+            direct_fallback_reads,
             busy_ms = l.busy_ms,
             fetch_ms = l.fetch_ms,
             start_ms = l.start_ms,

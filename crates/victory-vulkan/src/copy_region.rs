@@ -57,7 +57,7 @@ pub fn region(r: &ImageRegion) -> vk::ImageCopy {
 /// `vkCmdCopyImage` may copy between the two raw `VkFormat`s: both colour and the same
 /// texel-block size in bytes (`R32G32B32A32_UINT` and `BC7`, `R16G16B16A16_UINT` and `BC1`:
 /// "size-compatible" formats). `None` otherwise: a copy between colour formats of different
-/// block sizes is invalid, which [`crate::format::copy_image_formats_compatible`] does not check.
+/// block sizes is invalid.
 pub fn size_compatible(from: i32, to: i32) -> Option<((u32, u32), (u32, u32))> {
     let (a, b) = (vk::Format::from_raw(from), vk::Format::from_raw(to));
     let colour = vk::ImageAspectFlags::COLOR;
