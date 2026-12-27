@@ -351,7 +351,7 @@ pub(super) fn span_of_made(key: usize) -> Option<(u64, u64)> {
 
 /// Notes that the image for `key` was just filled from `start..start + len`.
 #[cfg(test)]
-pub(super) fn uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
+pub(crate) fn uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
     uploaded_with_phys(key, start, len, desc, None, true);
 }
 
@@ -498,6 +498,12 @@ pub(super) fn is_filling(key: usize) -> bool {
 /// Whether the memory of `key` is known to hold other bytes than its image was made from.
 pub(super) fn differs(key: usize) -> bool {
     super::content_hash::enabled() && hash_of_made(key).is_some_and(|(s, e, h)| super::content_hash::unchanged(s, e, h) == Some(false))
+}
+
+/// Whether `key`'s image is known to show its memory as it is now.
+pub(crate) fn shows_memory(key: usize) -> bool {
+    let same = || hash_of_made(key).is_some_and(|(s, e, h)| super::content_hash::unchanged(s, e, h) == Some(true));
+    super::content_hash::enabled() && !is_filling(key) && !super::dirty::is_dirty(key) && same() && !super::dirty::is_dirty(key)
 }
 
 /// Whether the memory image `key` was made from still holds the bytes it was made from

@@ -180,7 +180,10 @@ pub(crate) use storage::{storage_placed_view, storage_read_view, storage_view};
 pub(crate) mod warm_list;
 pub(crate) use level::{Level, refresh as refresh_level, refresh_rect};
 use made::{linear_mip0, span, track_writable_phys};
+#[cfg(test)]
+pub(crate) use made::uploaded as test_uploaded;
 pub(crate) use made::{
+    shows_memory,
     memory_changed, memory_changed_kind, missed, missed_count, note_bound_slot,
     dirty_snapshot, is_dirty, note_bound_storage_slot, prefetch_dirty, retire, retire_resource, stale, touch,
 };
