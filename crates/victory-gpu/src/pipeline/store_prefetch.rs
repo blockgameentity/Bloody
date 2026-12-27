@@ -30,6 +30,7 @@
 //! Both use the existing binary-store prefetch budget.
 //! `VICTORY_STORE_PREFETCH_MISS_STOP=<n>` ends the job after n consecutive store misses (default 256, 0 = never),
 //! `VICTORY_STORE_PREFETCH_ABSENT=0` scans the archive for every wanted hash (see `store_prefetch_absent`).
+//! Since 2026-12-27 the plan is the book of what the last loads bound (`recent_book`), when there is one; the waited book is the old plan.
 //! Counters: `store_prefetch.{planned,done,imported,prelinked,reused,missed,no_container,front,stopped,ms}`.
 
 use std::path::PathBuf;
@@ -39,7 +40,10 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::hot_pipelines::{Entry, parse_text};
+use budget::*;
+use plan::*;
+
+use super::hot_pipelines::{Entry, discard_source, parse_text, split_quad};
 
 #[inline]
 fn atomic_env_flag(cell: &'static AtomicU8, env: &'static str, default_on: bool) -> bool {
@@ -92,21 +96,22 @@ pub(super) fn prelink_enabled() -> bool {
         && super::async_make::enabled()
 }
 
-fn is_depth_only(entry: &Entry) -> bool {
-    matches!(entry, Entry::Graphics { color, shaders, dual: false, .. }
-        if color.is_empty() && matches!(shaders.as_slice(), [(stage, _)] if matches!(stage.as_str(), "vertex" | "mesh")))
+/// A vertex or mesh program alone: a depth-only draw, or one that writes no colour of its pass (stencil and occlusion volumes).
+fn is_single(entry: &Entry) -> bool {
+    matches!(entry, Entry::Graphics { shaders, dual: false, .. }
+        if matches!(shaders.as_slice(), [(stage, _)] if matches!(stage.as_str(), "vertex" | "mesh")))
 }
 
 // A slow cold compile tells us nothing about the cost of importing its binary.
 // This exception is limited to the path that requires both cached SPIR-V and a binary.
 fn depth_import(token: &str) -> bool {
-    super::hot_pipelines::parse_line(token).as_ref().is_some_and(is_depth_only)
+    super::hot_pipelines::parse_line(token).as_ref().is_some_and(is_single)
 }
 
-/// Only 2-stage vertex/mesh+pixel (GPL) and single-stage depth-only entries can be prefetched.
+/// Only 2-stage vertex/mesh+pixel (GPL) and single-stage entries can be prefetched.
 fn can_prefetch(entry: &Entry) -> bool {
     let Entry::Graphics { shaders, .. } = entry else { return false };
-    if is_depth_only(entry) {
+    if is_single(entry) {
         return true;
     }
     matches!(
@@ -173,70 +178,6 @@ fn fields(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("store_prefetch.{name}"), cell.load(Relaxed)));
     }
-}
-
-/// The graphics entries to prefetch: the waited book's first (its order is most dropped
-/// binds first), then the hot book's, each once, at most `max`; entries the slow list names
-/// (a build that took seconds is not a store hit) and unprefetchable shapes are left out.
-pub(super) fn plan(waited: &str, hot: &str, max: usize, slow: impl Fn(&str) -> bool) -> Vec<Entry> {
-    plan_scope(waited, hot, max, true, slow)
-}
-
-/// [`plan`], with the hot book left out unless `with_hot` (the default scope is the waited book only).
-pub(super) fn plan_scope(waited: &str, hot: &str, max: usize, with_hot: bool, slow: impl Fn(&str) -> bool) -> Vec<Entry> {
-    let mut seen = FxHashSet::default();
-    let mut out = Vec::new();
-    let hot = if with_hot { parse_text(hot) } else { Vec::new() };
-    for entry in parse_text(waited).into_iter().chain(hot) {
-        if out.len() >= max {
-            break;
-        }
-        if !can_prefetch(&entry) {
-            continue;
-        }
-        let token = entry.format();
-        if slow(&token) || !seen.insert(token) {
-            continue;
-        }
-        out.push(entry);
-    }
-    out
-}
-
-/// Graphics entries in the core prefix of `hot-pipelines.txt` stay near 99-100% bound across runs
-/// even when they stop appearing in recent waits; demote the cold last quarter while keeping
-/// waited order within each tier.
-const CORE_HOT_GRAPHICS: usize = 850;
-
-pub(super) fn prioritize_core(entries: &mut [Entry], hot: &str) {
-    let mut rank = FxHashMap::default();
-    for entry in parse_text(hot) {
-        if matches!(entry, Entry::Graphics { .. }) {
-            let idx = rank.len();
-            rank.insert(entry, idx);
-        }
-    }
-    if rank.is_empty() {
-        return;
-    }
-    let tail_start = (rank.len() * 3) / 4;
-    entries.sort_by_key(|entry| match rank.get(entry) {
-        Some(&i) if i < CORE_HOT_GRAPHICS => 0u8,
-        Some(&i) if i < tail_start => 1,
-        _ => 2,
-    });
-}
-
-/// Puts the pipelines of `hot` that `bake` names at the front: draws the title makes once (`list::bake`) must not meet a pipeline that is
-/// not made, whether an earlier run waited for them or not. How many there are.
-fn bakes_first(entries: &mut Vec<Entry>, hot: &str, bake: impl Fn(&str) -> bool) -> usize {
-    let mut front: Vec<Entry> = parse_text(hot).into_iter().filter(|e| can_prefetch(e) && e.hashes().into_iter().any(&bake)).collect();
-    let n = front.len();
-    let known: FxHashSet<String> = front.iter().map(Entry::format).collect();
-    entries.retain(|e| !known.contains(&e.format()));
-    front.append(entries);
-    *entries = front;
-    n
 }
 
 /// The 16-hex hash of a container, as `Shader::hash`.
@@ -417,19 +358,30 @@ fn run(archive: &std::path::Path) {
     let ram_wait = Duration::from_secs(env_num("VICTORY_STORE_PREFETCH_RAM_WAIT_S", 20));
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
     super::slow_list::load();
-    let max = max_entries_from(std::env::var("VICTORY_STORE_PREFETCH_MAX").ok().as_deref());
+    let max_raw = std::env::var("VICTORY_STORE_PREFETCH_MAX").ok();
+    let max = max_entries_from(max_raw.as_deref());
+    // What the last loads bound, all of it (`recent_book`); without that book, what the last one waited for.
+    let recent = super::recent_book::load();
+    let keep = !recent.is_empty();
     // Scope (b18): the book of every pipeline an earlier run bound imported 1972 libraries of which
     // 724 were bound, and the driver keeps each imported library in host memory (~+1.2 GiB PSS).
     let with_hot = std::env::var("VICTORY_STORE_PREFETCH_SCOPE").is_ok_and(|v| v.trim() == "hot");
     let hot_text = read("hot-pipelines.txt");
     let prelink = prelink_enabled();
-    let mut entries = plan_scope(&read(super::waited_book::FILE), &hot_text, max, with_hot, |token| {
-        super::slow_list::contains(token) && !(prelink && depth_import(token))
-    });
+    let mut entries = if keep {
+        let max = if max_raw.is_some_and(|v| !v.trim().is_empty()) { max } else { super::recent_book::MAX_ENTRIES };
+        plan_recent(&recent.graphics, max)
+    } else {
+        plan_scope(&read(super::waited_book::FILE), &hot_text, max, with_hot, |token| {
+            super::slow_list::contains(token) && !(prelink && depth_import(token))
+        })
+    };
     if !prelink {
-        entries.retain(|e| !is_depth_only(e));
+        entries.retain(|e| !is_single(e));
     }
-    prioritize_core(&mut entries, &hot_text);
+    if !keep {
+        prioritize_core(&mut entries, &hot_text);
+    }
     // The name table loads on a thread of its own.
     let named = Instant::now() + Duration::from_secs(10);
     while !victory_shaders::names::loaded() && Instant::now() < named {
@@ -532,7 +484,7 @@ fn run(archive: &std::path::Path) {
                     if STOPPED.load(Relaxed) != 0 || MISS_STOPPED.load(Relaxed) != 0 {
                         break;
                     }
-                    if let Some(hit) = prefetch_one(entry, containers) {
+                    if let Some(hit) = prefetch_one(entry, containers, keep) {
                         if miss_streak_over(&MISS_STREAK, hit, miss_stop) {
                             MISS_STOPPED.store(1, Relaxed);
                         }
@@ -561,168 +513,42 @@ fn run(archive: &std::path::Path) {
     );
 }
 
-/// Whether our own PSS passed `cap` MiB (`0` = no cap): the prefetch stops importing, the driver keeps
-/// every imported library in host memory.
-fn over_pss(pss: Option<u64>, cap: u64) -> bool {
-    cap != 0 && pss.is_some_and(|p| p >= cap)
-}
-
-/// Safety margin (MiB) for `/proc/self/status` `VmRSS` fast-path vs `/proc/self/smaps_rollup` `Pss`
-/// to cover SMP per-task `rss_stat` rounding without reading `smaps_rollup`.
-const RSS_MARGIN_MIB: u64 = 64;
-
-/// Cheap fast-path: `true` when `VmRSS + margin < cap`, proving `Pss < cap` without walking VMAs
-/// via `/proc/self/smaps_rollup`.
-#[inline]
-fn rss_under_cap(rss: Option<u64>, cap: u64) -> bool {
-    cap == 0 || rss.is_some_and(|r| r.saturating_add(RSS_MARGIN_MIB) < cap)
-}
-
-/// Minimum gap between budget checks across concurrent prefetch workers.
-const BUDGET_CHECK_COOLDOWN: Duration = Duration::from_millis(250);
-
-/// Why the prefetch stops importing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Stop {
-    /// `MemAvailable` fell below `VICTORY_STORE_PREFETCH_MIN_MIB`: it may recover.
-    LowRam { avail_mib: u64 },
-    /// Our own PSS stays over `VICTORY_STORE_PREFETCH_MAX_PSS_MIB` after a trim: the budget is spent.
-    Pss { pss_mib: u64 },
-}
-
-/// Stops prefetching once available host RAM drops below `min_mib` or our own PSS still meets
-/// `max_pss` after returning freed glibc/mimalloc pages via `trim`.
-#[cfg(test)]
-pub(super) fn stop_reason(
-    min_mib: u64,
-    max_pss: u64,
-    mem: impl Fn() -> Option<(u64, u64)>,
-    pss: impl Fn() -> Option<u64>,
-    trim: impl FnOnce(),
-) -> Option<Stop> {
-    stop_reason_with_rss(min_mib, max_pss, mem, || None, pss, trim)
-}
-
-/// [`stop_reason`] with a cheap `VmRSS` probe that skips reading `/proc/self/smaps_rollup`
-/// whenever `VmRSS + RSS_MARGIN_MIB < max_pss`.
-pub(super) fn stop_reason_with_rss(
-    min_mib: u64,
-    max_pss: u64,
-    mem: impl Fn() -> Option<(u64, u64)>,
-    rss: impl Fn() -> Option<u64>,
-    pss: impl Fn() -> Option<u64>,
-    trim: impl FnOnce(),
-) -> Option<Stop> {
-    if let Some((avail_mib, _)) = mem().filter(|&(avail, _)| avail < min_mib) {
-        return Some(Stop::LowRam { avail_mib });
-    }
-    if rss_under_cap(rss(), max_pss) {
-        return None;
-    }
-    if over_pss(pss(), max_pss) {
-        trim();
-        let after = pss();
-        return over_pss(after, max_pss).then(|| Stop::Pss { pss_mib: after.unwrap_or(0) });
-    }
-    None
-}
-
-#[cfg(test)]
-fn should_stop(
-    min_mib: u64,
-    max_pss: u64,
-    mem: impl Fn() -> Option<(u64, u64)>,
-    pss: impl Fn() -> Option<u64>,
-    trim: impl FnOnce(),
-) -> bool {
-    stop_reason(min_mib, max_pss, mem, pss, trim).is_some()
-}
-
-/// Whether a stop is final after `waited` of `ram_wait`: low RAM is waited out (the machine is
-/// shared with the user's other programs and a build; w208 gave up for good on the first
-/// look), a spent PSS budget never is.
-pub(super) fn waits_out(stop: Stop, waited: Duration, ram_wait: Duration) -> bool {
-    matches!(stop, Stop::LowRam { .. }) && waited < ram_wait
-}
-
-static BUDGET_GATE: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// Uncached budget check used before scanning containers and before spawning import workers.
-fn check_budget_now(min_mib: u64, max_pss: u64, ram_wait: Duration, allow_world: bool) -> Option<Stop> {
-    let mut last = BUDGET_GATE.lock();
-    let stop = check_budget_inner(min_mib, max_pss, ram_wait, allow_world);
-    *last = Some(Instant::now());
-    stop
-}
-
-/// The budget check of one importer, serialized with a short cooldown so concurrent workers
-/// never stampede `/proc/self/smaps_rollup` or `malloc_trim(0)`.
-fn check_budget(min_mib: u64, max_pss: u64, ram_wait: Duration, allow_world: bool) -> Option<Stop> {
-    if STOPPED.load(Relaxed) != 0 {
-        return None;
-    }
-    let mut last = BUDGET_GATE.lock();
-    if STOPPED.load(Relaxed) != 0 {
-        return None;
-    }
-    if last.is_some_and(|at| at.elapsed() < BUDGET_CHECK_COOLDOWN) {
-        return None;
-    }
-    let stop = check_budget_inner(min_mib, max_pss, ram_wait, allow_world);
-    *last = Some(Instant::now());
-    stop
-}
-
-fn check_budget_inner(min_mib: u64, max_pss: u64, ram_wait: Duration, allow_world: bool) -> Option<Stop> {
-    let began = Instant::now();
-    // Wait out LowRam using cheap /proc/meminfo reads only, without polling smaps_rollup.
-    loop {
-        if STOPPED.load(Relaxed) != 0 || (!allow_world && super::bg_world::world_now()) {
-            return None;
-        }
-        if let Some((avail_mib, _)) = crate::host_os::memory_mib().filter(|&(avail, _)| avail < min_mib) {
-            let stop = Stop::LowRam { avail_mib };
-            if !waits_out(stop, began.elapsed(), ram_wait) {
-                return Some(stop);
-            }
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
-        }
-        break;
-    }
-    stop_reason_with_rss(
-        min_mib,
-        max_pss,
-        || None,
-        || crate::host_os::own_resident_mib().map(|(rss, _)| rss),
-        crate::host_os::own_pss_mib,
-        victory_core::arena::trim,
-    )
-}
-
 /// `Some(imported)` when the store was asked, `None` when it was not (no container, not graphics).
-fn prefetch_one(entry: &Entry, containers: &FxHashMap<u64, ContainerBytes>) -> Option<bool> {
+/// `keep`: the pipeline is not evicted while it waits for its first bind.
+fn prefetch_one(entry: &Entry, containers: &FxHashMap<u64, ContainerBytes>, keep: bool) -> Option<bool> {
     let Entry::Graphics { color, depth, topology, elements, shaders, dual } = entry else { return None };
     let mut all = Vec::with_capacity(shaders.len());
     for (stage, hash) in shaders {
         let stage = super::record::STAGES.iter().copied().find(|s| *s == stage.as_str());
-        let key = parse_hash16(hash);
-        match (stage, key.and_then(|k| containers.get(&k))) {
-            (Some(stage), Some(ContainerBytes::Borrowed(bytes))) => {
-                all.push(super::archived_shader(stage, bytes));
-            }
-            (Some(stage), Some(ContainerBytes::Owned(bytes))) => {
-                all.push(super::shader(stage, bytes));
-            }
+        let (source, quad) = split_quad(hash);
+        if let (Some(_), Some(bits)) = (stage, quad)
+            && source == discard_source()
+        {
+            all.push(super::quad_mask::discard_only_twin(bits));
+            continue;
+        }
+        let key = parse_hash16(source);
+        let plain = match (stage, key.and_then(|k| containers.get(&k))) {
+            (Some(stage), Some(ContainerBytes::Borrowed(bytes))) => super::archived_shader(stage, bytes),
+            (Some(stage), Some(ContainerBytes::Owned(bytes))) => super::shader(stage, bytes),
             _ => {
                 NO_CONTAINER.fetch_add(1, Relaxed);
                 return None;
             }
-        }
+        };
+        all.push(match quad {
+            Some(bits) => super::quad_mask::twin_of(&plain, bits),
+            None => plain,
+        });
+    }
+    // Nothing is translated here: an import needs the module the binary was made from.
+    if keep && !entry.hashes().into_iter().all(victory_shaders::fast_cache::is_cached) {
+        MISSED.fetch_add(1, Relaxed);
+        return Some(false);
     }
     let hit = {
         let _name = ScopedThreadName::enter(c"vk-drv-pf");
-        super::vulkan::prefetch(&all, color, *depth, *topology, elements, *dual)
+        super::vulkan::prefetch(&all, color, *depth, *topology, elements, *dual, keep)
     };
     if hit {
         IMPORTED.fetch_add(1, Relaxed);
@@ -746,6 +572,10 @@ fn miss_streak_over(streak: &AtomicU64, hit: bool, limit: u64) -> bool {
 
 #[path = "store_prefetch_absent.rs"]
 mod absent;
+#[path = "store_prefetch_budget.rs"]
+mod budget;
+#[path = "store_prefetch_plan.rs"]
+mod plan;
 
 #[cfg(test)]
 #[path = "store_prefetch_tests.rs"]

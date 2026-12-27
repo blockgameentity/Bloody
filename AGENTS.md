@@ -548,6 +548,12 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   that long together (or a tenth of the frame before, at most 400 ms) for graphics pipelines of the warm book, queued ones too; read `draw_bind_wait.{made,late,longest_us,no_share}`. `VICTORY_SHADOW_ARGS_REPAIR`
   (`=0` = old): indirect arguments recorded before their range moved into VRAM are read from there; bad records `0xf2ede8e3 e6e1fcf7 faf5f0eb` are our own edge poison. Read
   `vram_shadow.args.repaired`. `docs/status/late-pipelines-args-2026-12-26.md`.
+- **What the last loads bound is in memory before the world (2026-12-27, `VICTORY_RECENT_BOOK`, default on, `=0` = old; runtime, no warm, CPU-proved only, never loaded).** w405 and w406 lost 109 and 42 draws and waited for 963 and 487
+  pipelines that were nearly all in the store: the boot prefetch took 1,024 entries of the *waited* book, which a served pipeline leaves again, and the cold eviction dropped what it had linked 5 s into the world. Each soak now writes
+  `<cache>/recent-pipelines.txt` (`<loads ago> <token>`, newest load first, dropped after 8 loads; made from the sibling runs when missing); the prefetch links all of it, quad twins and single stages with colour too, and it is kept until its first bind.
+  Read `recent_book.{graphics,compute,kept_graphics,kept_compute}`, `store_prefetch.{planned,prelinked,missed,stopped}` (`prelinked` near `planned`, `stopped` 0) and the `waits` lines. `pipeline/recent_book.rs`, `victory-harness/src/recent_book.rs`.
+  `VICTORY_SLOW_STORED=1` = old: the slow list judges pipelines the binary store holds.
+  A program no load bound is still translated at its first bind (`ptfx`: 6 s): `target/loop/w317-work/result-381.md` has the plan.
 - **A draw made once waits as a compute bind does (2026-12-26, `VICTORY_ONCE_DRAW_WAIT`, default on, `=0` = old; runtime, no warm, CPU-proved only, not loaded yet).** A pass whose target is not
   output-shaped and that has not yet been drawn into in 120 frames in a row (texture bakes, cached shadow maps) waits up to `VICTORY_COMPUTE_BIND_WAIT_MS` for a pipeline, outside the 50 ms a frame; `once_draw_wait.{made,late,longest_us}`,
   `late` must be 0 on a warm cache. Lost draws are named: log `draws are lost: ...`, counters `lost_draw.{once,again,at.*}`, report line `lost draws` (programs, target size, frame, `once` = not made again). `pipeline/once_draw.rs`.

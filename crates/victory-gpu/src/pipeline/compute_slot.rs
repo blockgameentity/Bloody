@@ -58,6 +58,11 @@ impl Slot {
         matches!(self.state.load(Ordering::Acquire), STATE_READY | STATE_REFUSED)
     }
 
+    /// Made, and no dispatch has used it yet.
+    pub(super) fn never_bound(&self) -> bool {
+        self.is_finished() && !self.ever_bound.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
         !self.is_finished()

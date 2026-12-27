@@ -66,10 +66,10 @@ fn a_container_is_found_by_the_hash_a_shader_reports() {
 }
 
 #[test]
-fn the_slow_list_exception_only_covers_depth_imports() {
+fn the_slow_list_exception_only_covers_single_stage_imports() {
     assert!(depth_import("hot-pipeline|g||124|4|-|mesh:5555555555555555"));
     assert!(depth_import("hot-pipeline|g||124|4|-|vertex:5555555555555555"));
-    for token in [A, B, C, COMPUTE, "hot-pipeline|g|97|124|4|-|mesh:5555555555555555"] {
+    for token in [A, B, C, COMPUTE] {
         assert!(!depth_import(token));
     }
 }
@@ -93,7 +93,25 @@ fn unprefetchable_graphics_shapes_are_dropped_from_the_plan() {
     ]
     .join("\n");
     let got = plan_scope(&waited, "", 100, false, |_| false);
-    assert_eq!(tokens(&got), [depth_only, dual_pair.as_str(), C]);
+    assert_eq!(tokens(&got), [one_with_color, depth_only, dual_pair.as_str(), C]);
+}
+
+/// w406: 166 pipelines the run before had bound were past the old cap of 1,024, and nine binds were of a vertex or mesh program alone.
+#[test]
+fn all_that_the_last_loads_bound_is_planned_in_the_order_it_was_bound() {
+    let _serial = crate::test_serial::lock();
+    let tok = |n: usize| format!("hot-pipeline|g|97|-|4|-|vertex:{n:016x},pixel:{n:016x}");
+    let single = "hot-pipeline|g|83|130|4|-|mesh:9999999999999999";
+    let twin = format!("{A}|quad:5");
+    let mut text = format!("0 {twin}\n0 {single}\n0 {COMPUTE}\n");
+    for n in 0..2000 {
+        text.push_str(&format!("{} {}\n", n / 1000, tok(n + 1)));
+    }
+    let book = super::super::recent_book::Book::parse(&text);
+    let got = tokens(&plan_recent(&book.graphics, super::super::recent_book::MAX_ENTRIES));
+    assert_eq!(got.len(), 2002);
+    assert_eq!((got[0].as_str(), &got[1], &got[2000], &got[2001]), (single, &tok(1), &tok(2000), &twin));
+    assert_eq!(plan_recent(&book.graphics, 7).len(), 7);
 }
 
 #[test]

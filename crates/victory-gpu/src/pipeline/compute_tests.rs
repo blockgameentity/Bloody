@@ -130,3 +130,19 @@ fn a_program_a_dispatch_used_is_never_evicted() {
     assert!(slot(true).is_finished(), "used once: kept");
     assert!(slot(false).is_empty(), "primed and never used: goes");
 }
+
+#[test]
+fn a_primed_kernel_the_last_loads_dispatched_is_not_evicted_before_its_scene() {
+    let _serial = crate::test_serial::lock();
+    let made: FxHashMap<String, Made> = [("listed", false), ("unlisted", false), ("used", true)]
+        .into_iter()
+        .map(|(name, bound)| {
+            let slot = Made::default();
+            slot.test_ready(bound);
+            (name.to_owned(), slot)
+        })
+        .collect();
+    let (slots, kept) = evictable(&made, |h| h != "unlisted");
+    assert_eq!((slots.len(), kept), (2, 1));
+    assert!(!slots.iter().any(|s| Arc::ptr_eq(s, &made["listed"])));
+}

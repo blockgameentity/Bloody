@@ -48,6 +48,7 @@ pub fn soak_with_env(
     let rss_start = resident();
     let began = Instant::now();
     let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    crate::recent_book::seed_before(options);
     let setup = crate::soak_setup::Setup::prepare(options, attempt_id, seq)?;
     let trace_file = setup.trace_file.clone();
     let log_file = setup.log_file.clone();

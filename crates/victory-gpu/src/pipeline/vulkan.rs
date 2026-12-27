@@ -406,11 +406,7 @@ fn bind_base(
             };
             return resolve_async_quad_bind(
                 twin_ready,
-                || {
-                    if let Some(slot) = twin_slot {
-                        queue_twin_if_first(&slot, draw, shaders, color, depth, topology, dual);
-                    }
-                },
+                || twin_slot.and_then(|slot| queue_twin_if_first(&slot, draw, shaders, color, depth, topology, dual)),
                 || bind_or_queue_plain(draw, plain_shaders, color, depth, topology, dual, plain_key),
             );
         }
@@ -432,22 +428,20 @@ fn bind_base(
 
 /// Resolves an async bind when `quad_mask::apply` admitted a masked twin:
 /// - Ready twin -> returns `Some(twin_cmd)` immediately.
+/// - A twin the boot prefetch linked -> bound at its first bind.
 /// - Pending twin -> queues the twin compile (deprioritized, first bind only)
 ///   and falls back to `bind_or_queue_plain` so a ready plain pipeline is bound
 ///   with zero dropped draws (or queued at normal priority if not ready yet).
 /// - Refused twin -> falls back to `bind_or_queue_plain` without re-queueing.
 fn resolve_async_quad_bind<C>(
     twin_ready: Option<Option<C>>,
-    queue_twin: impl FnOnce(),
+    queue_twin: impl FnOnce() -> Option<C>,
     bind_or_queue_plain: impl FnOnce() -> Option<C>,
 ) -> Option<C> {
     match twin_ready {
         Some(Some(cmd)) => Some(cmd),
         Some(None) => bind_or_queue_plain(),
-        None => {
-            queue_twin();
-            bind_or_queue_plain()
-        }
+        None => queue_twin().or_else(bind_or_queue_plain),
     }
 }
 
@@ -459,12 +453,17 @@ fn queue_twin_if_first(
     depth: Option<i32>,
     topology: u32,
     dual: bool,
-) {
+) -> Option<Command> {
     if !slot.begin() {
-        return;
+        return None;
+    }
+    super::counters::miss(draw, shaders, color, depth, topology);
+    if let Some(command) = prelink::consume(slot, topology, shaders) {
+        // No build will log its book line: the next run's prefetch reads it.
+        let _ = super::hot_pipelines::Entry::graphics(shaders, color, depth, topology, &draw.elements, dual);
+        return Some(command);
     }
     // Its warm-book line is logged by `Entry::graphics` when the build starts.
-    super::counters::miss(draw, shaders, color, depth, topology);
     let shaders = shaders.to_vec();
     let color = color.to_vec();
     let elements = draw.elements.clone();
@@ -490,6 +489,7 @@ fn queue_twin_if_first(
         );
     });
     super::async_make::submit_graphics(super::async_make::Lane::Graphics, priority, blocked, false, job);
+    None
 }
 
 fn bind_or_queue_plain(
@@ -1037,6 +1037,7 @@ pub(super) fn evict_cold(policy: super::cold_evict::Policy) -> u64 {
     let slots: Vec<Arc<Slot>> = map.lock().values().cloned().collect();
     let mut evicted = 0u64;
     let mut never_bound = 0u64;
+    super::recent_book::note_kept(false, slots.iter().filter(|s| prelink::is_kept(s)).count() as u64);
     for slot in slots {
         if let Some((old, was_never_bound)) = slot.evict_if_cold(policy) {
             super::cold_evict::retire_pipeline(old);
@@ -1507,7 +1508,7 @@ mod tests {
         let mut plain_checked = 0u32;
         let out = resolve_async_quad_bind(
             None,
-            || twin_queued += 1,
+            || { twin_queued += 1; None },
             || {
                 plain_checked += 1;
                 Some("plain_cmd")
@@ -1519,12 +1520,18 @@ mod tests {
     }
 
     #[test]
+    fn quad_mask_prelinked_twin_binds_at_its_first_bind() {
+        let out = resolve_async_quad_bind(None, || Some("prelinked twin"), || panic!("the plain pipeline is not needed"));
+        assert_eq!(out, Some("prelinked twin"));
+    }
+
+    #[test]
     fn quad_mask_ready_twin_binds_twin_without_queueing_or_plain_fallback() {
         let mut twin_queued = 0u32;
         let mut plain_checked = 0u32;
         let out = resolve_async_quad_bind(
             Some(Some("twin_cmd")),
-            || twin_queued += 1,
+            || { twin_queued += 1; None },
             || {
                 plain_checked += 1;
                 Some("plain_cmd")
@@ -1541,7 +1548,7 @@ mod tests {
         let mut plain_checked = 0u32;
         let out = resolve_async_quad_bind(
             Some(None),
-            || twin_queued += 1,
+            || { twin_queued += 1; None },
             || {
                 plain_checked += 1;
                 Some("plain_cmd")
@@ -1557,7 +1564,7 @@ mod tests {
         let events = std::cell::RefCell::new(Vec::new());
         let out: Option<&str> = resolve_async_quad_bind(
             None,
-            || events.borrow_mut().push("queue_twin"),
+            || { events.borrow_mut().push("queue_twin"); None },
             || {
                 events.borrow_mut().push("queue_plain");
                 None

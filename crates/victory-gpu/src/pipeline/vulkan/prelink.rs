@@ -18,16 +18,19 @@ pub(super) struct Ready {
     store_backed: bool,
     created_frame: u64,
     created_ms: u64,
+    /// The last loads bound it: it waits for its first bind however long that takes (`recent_book`).
+    keep: bool,
 }
 
 #[inline]
 fn is_ready_cold(
+    keep: bool,
     store_backed: bool,
     created_frame: u64,
     created_ms: u64,
     policy: crate::pipeline::cold_evict::Policy,
 ) -> bool {
-    store_backed && policy.is_cold_for(created_frame, created_ms, false)
+    !keep && store_backed && policy.is_cold_for(created_frame, created_ms, false)
 }
 
 /// Removes a cold never-bound prelinked pipeline from `slot.ready` so driver
@@ -38,11 +41,16 @@ pub(super) fn take_if_cold(
 ) -> Option<Arc<Pipeline>> {
     let mut ready = slot.ready.try_lock()?;
     let entry = ready.as_deref()?;
-    if !is_ready_cold(entry.store_backed, entry.created_frame, entry.created_ms, policy) {
+    if !is_ready_cold(entry.keep, entry.store_backed, entry.created_frame, entry.created_ms, policy) {
         return None;
     }
     let taken = ready.take()?;
     Some(Arc::new(taken.pipeline))
+}
+
+/// Whether `slot` holds a pipeline that is kept for its first bind.
+pub(super) fn is_kept(slot: &Slot) -> bool {
+    slot.ready.try_lock().is_some_and(|r| r.as_deref().is_some_and(|r| r.keep))
 }
 
 // Only the first real bind publishes diagnostics and schedules an optimized relink.
@@ -72,7 +80,12 @@ pub(super) fn consume(slot: &Made, topology: u32, shaders: &[Arc<Shader>]) -> Op
     slot.set_result(made, store_backed);
     crate::pipeline::waits::finished(crate::pipeline::waits::id_of(slot), true);
     store_prefetch::REUSED.fetch_add(1, Ordering::Relaxed);
-    // Keep file I/O off the recording thread and coalesce bursts of first binds.
+    publish_soon();
+    slot.bind_command()
+}
+
+/// Publishes the pipeline counters from a worker: file I/O stays off the recording thread, bursts of first binds are one.
+pub(super) fn publish_soon() {
     static PUBLISH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !PUBLISH.swap(true, Ordering::AcqRel) {
         async_make::submit_to(async_make::Lane::Background, Box::new(|| {
@@ -80,11 +93,10 @@ pub(super) fn consume(slot: &Made, topology: u32, shaders: &[Arc<Shader>]) -> Op
             crate::pipeline::counters::publish();
         }));
     }
-    slot.bind_command()
 }
 
-fn depth_only(shaders: &[Arc<Shader>], color: &[i32], dual: bool) -> bool {
-    matches!(shaders, [s] if matches!(s.stage, "mesh" | "vertex")) && color.is_empty() && !dual
+fn single_stage(shaders: &[Arc<Shader>], dual: bool) -> bool {
+    matches!(shaders, [s] if matches!(s.stage, "mesh" | "vertex")) && !dual
 }
 
 /// Makes the linked parts of one graphics pipeline now, on the calling thread, and keeps them
@@ -97,6 +109,7 @@ pub(in crate::pipeline) fn prefetch(
     topology: u32,
     elements: &[(u32, u32, u32)],
     dual: bool,
+    keep: bool,
 ) -> bool {
     let Some(queue) = crate::record::shared_if_open() else {
         return false;
@@ -122,7 +135,7 @@ pub(in crate::pipeline) fn prefetch(
     if dual && !dual_source::supported() {
         return false;
     }
-    let single = depth_only(shaders, color, dual);
+    let single = single_stage(shaders, dual);
     let prelink =
         store_prefetch::prelink_enabled();
     if single && !prelink {
@@ -191,6 +204,7 @@ pub(in crate::pipeline) fn prefetch(
                 store_backed,
                 created_frame: crate::frame::current(),
                 created_ms: crate::pipeline::cold_evict::now_ms(),
+                keep,
             }));
             store_prefetch::PRELINKED.fetch_add(1, Ordering::Relaxed);
         }
@@ -220,16 +234,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_single_pre_raster_stage_can_import_as_depth_only() {
+    fn only_a_single_pre_raster_stage_imports_whole() {
         let vs = crate::pipeline::shader("vertex", b"depth-only-vs");
         let ms = crate::pipeline::shader("mesh", b"depth-only-ms");
         let ps = crate::pipeline::shader("pixel", b"depth-only-ps");
-        assert!(depth_only(std::slice::from_ref(&vs), &[], false));
-        assert!(depth_only(std::slice::from_ref(&ms), &[], false));
-        assert!(!depth_only(std::slice::from_ref(&ps), &[], false));
-        assert!(!depth_only(std::slice::from_ref(&vs), &[97], false));
-        assert!(!depth_only(&[ms], &[], true));
-        assert!(!depth_only(&[vs, ps], &[], false));
+        assert!(single_stage(std::slice::from_ref(&vs), false));
+        assert!(single_stage(std::slice::from_ref(&ms), false));
+        assert!(!single_stage(std::slice::from_ref(&ps), false));
+        assert!(!single_stage(&[ms], true));
+        assert!(!single_stage(&[vs, ps], false));
     }
 
     #[test]
@@ -245,9 +258,10 @@ mod tests {
     fn ready_eviction_requires_store_backed_and_never_bound_policy() {
         let policy = crate::pipeline::cold_evict::Policy::build(1000, 600, 60_000, true, 40_000, 30_000, 500, 20_000);
         // Never-bound uses 150 frames / 10_000 ms in steady state.
-        assert!(!is_ready_cold(false, 800, 40_000, policy), "non-store-backed is never evicted");
-        assert!(!is_ready_cold(true, 900, 40_000, policy), "too few frames");
-        assert!(!is_ready_cold(true, 800, 55_000, policy), "too little wall time");
-        assert!(is_ready_cold(true, 800, 40_000, policy), "store-backed never-bound evicts aggressively");
+        assert!(!is_ready_cold(false, false, 800, 40_000, policy), "non-store-backed is never evicted");
+        assert!(!is_ready_cold(false, true, 900, 40_000, policy), "too few frames");
+        assert!(!is_ready_cold(false, true, 800, 55_000, policy), "too little wall time");
+        assert!(is_ready_cold(false, true, 800, 40_000, policy), "store-backed never-bound evicts aggressively");
+        assert!(!is_ready_cold(true, true, 800, 40_000, policy), "what the last loads bound waits for its scene");
     }
 }

@@ -44,6 +44,7 @@ pub(super) fn preload() {
                     "warm book read: these graphics builds are cheap for lane borrowing"
                 );
                 super::slow_list::load();
+                super::recent_book::load();
                 let _ = SET.set(set);
             });
     });

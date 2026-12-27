@@ -527,13 +527,21 @@ fn made(
     Built::Done(Some(Arc::new(pipeline)), store_backed)
 }
 
+/// The slots an eviction pass may look at, and how many it leaves alone: one the last loads dispatched (`keeps`) waits for its scene, however late.
+fn evictable(made: &FxHashMap<String, Made>, keeps: impl Fn(&str) -> bool) -> (Vec<Made>, u64) {
+    let slots: Vec<Made> = made.iter().filter(|(hash, slot)| !(slot.never_bound() && keeps(hash))).map(|(_, slot)| slot.clone()).collect();
+    let kept = (made.len() - slots.len()) as u64;
+    (slots, kept)
+}
+
 /// Cold-evicts binary-store-backed compute pipelines that meet `policy`,
 /// retiring their handles through [`crate::remap::retire`].
 pub(super) fn evict_cold(policy: super::cold_evict::Policy) -> u64 {
     let Some(map) = MADE.get() else {
         return 0;
     };
-    let slots: Vec<Arc<Slot>> = map.lock().values().cloned().collect();
+    let (slots, kept) = evictable(&map.lock(), super::recent_book::keeps_compute);
+    super::recent_book::note_kept(true, kept);
     let mut evicted = 0u64;
     for slot in slots {
         if let Some(old) = slot.evict_if_cold(policy) {

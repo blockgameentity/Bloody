@@ -448,6 +448,7 @@ pub use linked::precompile as library_precompile;
 pub mod async_make;
 mod async_pool;
 mod known_hot;
+mod recent_book;
 pub(crate) mod slow_list;
 mod lane_borrow;
 mod par_parts;

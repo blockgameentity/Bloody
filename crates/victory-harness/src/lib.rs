@@ -34,6 +34,7 @@ pub mod hot_shaders;
 pub mod idle_probe;
 pub mod lit_clock;
 pub mod pending_at;
+pub mod recent_book;
 pub mod report_waits;
 pub mod profile_fold;
 pub mod guest_images;
