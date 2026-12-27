@@ -1164,6 +1164,8 @@ window total unavailable. Compare with the machine-wide reclaim line separately.
 - **Stalls** are classified `DEADLOCK (0% CPU)` / `SPIN-LOOP` / `BUSY` from a
   150 ms CPU/disk sample; thread stacks (`.pdata`-resolved, host frames via
   `addr2line`, deduplicated) and `/proc` wait channels are dumped on `SIGUSR2`.
+- `VICTORY_TRACE_QUIET_YIELD=1` (2026-12-27, **off**, runtime, no warm, never loaded): `Sleep(0)` and `SwitchToThread` stay out of the call ring (no shared ring index, no return
+  trampoline; the export, spin recorder, park and crit spans run as before), so `calls-*.txt` holds other calls than the title's value wait. Bench, ns a yield: 1 thread 31 -> 12, 6 threads 242 -> 25.
 - **Call trace** (`VICTORY_TRACE_CALLS`, on by default; `=0` when
   benchmarking): ring of the last 4096 HLE calls with return values and
   string args, flushed to `<out>/calls-*.txt` on crash/exit/stall.

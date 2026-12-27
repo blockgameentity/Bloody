@@ -768,6 +768,7 @@ impl LoadedImage {
                                 );
                                 let mut site = TraceSite::new(name, address);
                                 site.ring = ring;
+                                site.quiet = crate::trace_quiet::of(name);
                                 if crit {
                                     site.record_for_critpath();
                                 }

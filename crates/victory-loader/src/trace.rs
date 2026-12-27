@@ -33,6 +33,8 @@ pub struct TraceSite {
     pub crit_exact: bool,
     /// A yield import (`Sleep`, `SwitchToThread`): its calls are also fed to the spin recorder / park (`critpath::spin_call`).
     pub spin: crate::trace_crit::SpinImport,
+    /// A yield import whose yields stay out of the call ring (`trace_quiet`).
+    pub(crate) quiet: crate::trace_crit::SpinImport,
 }
 
 impl TraceSite {
@@ -45,6 +47,7 @@ impl TraceSite {
             crit_family: 0,
             crit_exact: false,
             spin: crate::trace_crit::SpinImport::None,
+            quiet: crate::trace_crit::SpinImport::None,
         }
     }
 
@@ -238,7 +241,7 @@ pub extern "C" fn trace_enter(
     guest_rdi: u64,
     guest_rsi: u64,
 ) -> u64 {
-    let ring = site.ring && enabled();
+    let ring = site.ring && !site.quiet.is_yield(a) && enabled();
     let crit = if site.crit_family != 0 {
         victory_core::critpath::hle_begin(site.crit_exact)
     } else {
@@ -481,7 +484,8 @@ pub fn write_trace() {
             let site = unsafe { &*(at as *const TraceSite) };
             let _ = f.write_all(site.name.as_bytes());
             let mut preview = [0u8; crate::trace_args::PREVIEW_CAP];
-            let plen = crate::trace_args::copy_preview(idx, &mut preview);
+            // A slot keeps the preview of its last user that captured one.
+            let plen = if site.preview == crate::trace_args::PreviewKind::None { 0 } else { crate::trace_args::copy_preview(idx, &mut preview) };
             if plen > 0 {
                 let _ = f.write_all(b"(\"");
                 let _ = f.write_all(&preview[..plen]);

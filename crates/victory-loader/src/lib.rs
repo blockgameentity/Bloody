@@ -36,6 +36,7 @@ pub mod thunks;
 pub mod trace;
 mod trace_args;
 mod trace_crit;
+mod trace_quiet;
 pub mod turn_limit;
 pub mod ultrawide;
 
