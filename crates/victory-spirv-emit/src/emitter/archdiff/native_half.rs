@@ -170,8 +170,8 @@ impl Native<'_> {
             }
             _ => {
                 let r = match name {
-                    "v_cvt_f16_f32" => half::store(self.f32_src(v, 0, &srcs[0])?, mode),
-                    _ if unary => half::store(unary_half(name, half::read(h(self, 0)?, mode)), mode),
+                    "v_cvt_f16_f32" => self.store_half(self.f32_src(v, 0, &srcs[0])?, mode),
+                    _ if unary => self.store_half(unary_half(name, half::read(h(self, 0)?, mode)), mode),
                     "v_add_f16" => half::add(h(self, 0)?, h(self, 1)?, mode),
                     "v_sub_f16" => half::add(h(self, 0)?, h(self, 1)? ^ 0x8000, mode),
                     "v_subrev_f16" => half::add(h(self, 1)?, h(self, 0)? ^ 0x8000, mode),
@@ -253,13 +253,21 @@ impl Native<'_> {
         let word = match name {
             "v_fma_mix_f32" => r.to_bits(),
             _ => {
-                let h = u32::from(half::store(r, Mode::default()));
+                let h = u32::from(self.store_half(r, Mode::default()));
                 let old = self.read(&dst)?;
                 if name == "v_fma_mixlo_f16" { (old & 0xffff_0000) | h } else { (old & 0xffff) | h << 16 }
             }
         };
         self.write32(&dst, word)?;
         Ok(true)
+    }
+
+    fn store_half(&self, x: f32, mode: Mode) -> u16 {
+        if !self.round_rtz {
+            return half::store(x, mode);
+        }
+        let x = if mode.clamp { victory_isa_ref::float::clamp_01(x) } else { x };
+        half::to_f16_bits_rtz(x, mode.canonical_nan)
     }
 
     /// `v_cmp[x]_<cond>_f16` and `v_cmp[x]_class_f16`, every lane the model runs: the mask goes to

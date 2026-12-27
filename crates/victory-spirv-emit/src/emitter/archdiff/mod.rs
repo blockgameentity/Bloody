@@ -176,6 +176,7 @@ mod tests_pos_w;
 mod mesh_outputs;
 mod pixel_ref;
 mod pixel_wave;
+mod settled;
 mod tests_pixel_census;
 mod tests_console_census;
 mod tests_sampler_heap;

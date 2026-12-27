@@ -60,6 +60,7 @@ pub(super) struct Outcome {
 /// `program` for `seed`; with `live`, the register build and those registers at the end instead of the exports.
 pub(super) fn compare(program: &NativeProgram, psv: Option<&Arc<Psv>>, seed: u64, live: Option<&BTreeSet<Reg>>) -> Result<Outcome, String> {
     silence_panics();
+    victory_isa_ref::host_math::set(std::env::var_os("ARCHDIFF_SAME_MATH").is_some());
     let out = super::float_env::scoped(program, || inner(program, psv, seed, live));
     PLAN.set(None);
     NUDGE.set(0.0);

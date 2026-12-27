@@ -117,7 +117,7 @@ impl Native<'_> {
                 }
                 self.tainting = (0..n).any(|k| self.mem.in_window(address + 4 * u64::from(k)));
                 // `s_buffer_load` reads zero past `NUM_RECORDS` (bytes, dword by dword).
-                let mask = if name.starts_with("s_buffer_") && super::strides::no_view(w(0)) {
+                let mask = if name.starts_with("s_buffer_") && super::strides::no_view(w(0), w(1)) {
                     0
                 } else if name.starts_with("s_buffer_") {
                     let rel = address.wrapping_sub(u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32);
@@ -138,8 +138,9 @@ impl Native<'_> {
                 };
                 let window = self.tainting;
                 for k in 0..n {
-                    // A T# field a test lays over a window (`fake::TSHARP_SLOTS`) is meant to agree.
-                    self.tainting = window && !super::fake::tsharp_agreed(at + 4 * u64::from(k));
+                    // A T# field a test lays over a window (`fake::TSHARP_SLOTS`) is meant to agree
+                    // (except under `pixel_ref`, where `auto_views` lays a real T# on native and a stamp on ours).
+                    self.tainting = window && (super::pixel_ref::on() || !super::fake::tsharp_agreed(at + 4 * u64::from(k)));
                     let v = if mask >> k & 1 != 0 { self.mem.read(at + 4 * u64::from(k), 4) as u32 } else { 0 };
                     if window {
                         super::wg_images::loaded(*d + k as u8, at + 4 * u64::from(k));
@@ -280,7 +281,7 @@ impl Native<'_> {
                     }
                 }
                 let past = *idxen && name.starts_with("buffer_load") && starts_past_4g(words, index, stride);
-                let mask = if past || super::strides::no_view(words[0]) { 0 } else { range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole) };
+                let mask = if past || super::strides::no_view(words[0], words[1]) { 0 } else { range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole) };
                 let mask = if *idxen { mask } else { mask & below_4g(words, voff + u64::from(*offset) + soff) };
                 let mut at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
                 // A dword access drops the offset's two low bits, as the translation does (`view_direct::byte_pointer`):

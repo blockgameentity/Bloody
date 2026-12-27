@@ -65,6 +65,8 @@ pub struct Native<'a> {
     /// EXEC when each register was last written: a scalar written while a lane is off
     /// is, by design, not that lane's value in the translation (it skips the region).
     pub written_exec: BTreeMap<Key, u64>,
+    /// Whether `HW_REG_MODE[3:2]` is 3 (round 16-bit floats toward zero, matching `round16.rs`).
+    pub(super) round_rtz: bool,
 }
 
 /// Where the native model places the program's own code for `s_getpc_b64`.
@@ -148,6 +150,7 @@ impl<'a> Native<'a> {
             mask_keys: std::collections::BTreeSet::new(),
             masking: false,
             written_exec: BTreeMap::new(),
+            round_rtz: false,
         }
     }
 
@@ -192,6 +195,10 @@ impl<'a> Native<'a> {
             n.per_lane(|n| if pixel_ref::on() { n.pixel_export(&fields) } else { n.record_export(&fields) })?;
         } else if name.starts_with("v_interp_") && pixel_ref::on() {
             n.per_lane(|n| n.interpolate(name, &fields))?;
+        } else if matches!(name, "s_round_mode" | "s_setreg_imm32_b32" | "s_setreg_b32") {
+            if let Some(rtz) = pixel_ref::mode16_rtz(name, &fields) {
+                n.round_rtz = rtz;
+            }
         } else if IGNORED.contains(&name) {
         } else if name == "s_branch" || name.starts_with("s_cbranch_") {
             let Fields::Sopp { imm } = fields else { return Err("ref: branch fields".into()) };

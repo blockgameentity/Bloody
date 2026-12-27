@@ -58,6 +58,26 @@ pub(super) fn on() -> bool {
     PLAN.with(|p| p.borrow().is_some())
 }
 
+/// Decodes a `MODE` write into `Some(true)` for round-toward-zero (mode 3), `Some(false)` for
+/// other modes, or `None` when bits 3:2 are left unchanged.
+pub(super) fn mode16_rtz(name: &str, f: &Fields) -> Option<bool> {
+    let m = match (name, f) {
+        ("s_round_mode", Fields::Sopp { imm }) => (imm >> 2 & 3) as u8,
+        ("s_setreg_imm32_b32" | "s_setreg_b32", Fields::Sop { src, imm: Some(h), .. }) => {
+            let (id, off, size) = (u32::from(*h) & 0x3F, u32::from(*h) >> 6 & 0x1F, (u32::from(*h) >> 11 & 0x1F) + 1);
+            if id != 1 || off >= 4 || off + size <= 2 {
+                return None;
+            }
+            match src.first() {
+                Some(&Operand::Literal(x)) if off <= 2 && off + size >= 4 => (x >> (2 - off) & 3) as u8,
+                _ => 0,
+            }
+        }
+        _ => return None,
+    };
+    Some(m == 3)
+}
+
 /// The word channel `ch` of the interpolant at `location` holds at `lane`: lanes are quads (`x = lane & 1`,
 /// `y = lane >> 1 & 1`), 16 lanes a triangle. Flat ones are the triangle's, a third of them small integers.
 pub(super) fn attribute(seed: u64, location: u32, ch: u8, lane: usize, flat: bool, int: bool) -> u32 {
@@ -95,12 +115,16 @@ pub(super) fn fetched(slot: u32, ch: u32, at: [i32; 3], uint: bool) -> u32 {
 }
 
 /// The slot, tag and integer format of the image a T# names: `pixel_wave.rs` writes them in word 0 of those it lays; the
-/// seeded windows stamp every other record as slot 4, 2D.
+/// seeded windows stamp every other record as slot 4, 2D. A word outside every window has no `VIEW` tag, so the
+/// translation reads slot 0 (the stand-in).
 fn image_of(word0: u32) -> (u32, u32, bool) {
     if word0 >> 24 & 0xf == LAID {
         return (word0 & 0xffff, word0 & 0x7000_0000, word0 & UINT_IMAGE_BIT != 0);
     }
-    (4, 0, false)
+    if word0 == super::fake::MAGIC {
+        return (4, 0, false);
+    }
+    (0, 0, false)
 }
 
 /// Marks word 0 of a T# with its slot word (bits 24..28 are free there).
@@ -186,7 +210,12 @@ impl Native<'_> {
         if v.clamp {
             x = x.clamp(0.0, 1.0);
         }
-        let (half, old) = (to_f16_bits(x, true), self.read(&dst)?);
+        let half = if self.round_rtz {
+            victory_isa_ref::half::to_f16_bits_rtz(x, true)
+        } else {
+            to_f16_bits(x, true)
+        };
+        let old = self.read(&dst)?;
         let whole = if v.opsel & 8 != 0 { pack(old as u16, half) } else { pack(half, (old >> 16) as u16) };
         self.write32(&dst, whole)
     }
@@ -226,7 +255,7 @@ impl Native<'_> {
         let gather = name.starts_with("image_gather4");
         if name == "image_get_resinfo" {
             let shape = TSHARP_SHAPE.with(Cell::get);
-            let (Some([w, h, d, levels]), Some(_)) = (shape.filter(|_| slot != 4), seen(*dim, ImageOp::Query, tag)) else { return Ok(false) };
+            let (Some([w, h, d, levels]), Some(_)) = (shape.filter(|_| slot != 4 && slot != 0), seen(*dim, ImageOp::Query, tag)) else { return Ok(false) };
             let deep = !matches!(kind, 0 | 1 | 6);
             out = [w, if matches!(kind, 0 | 4) { 1 } else { h }, if !deep { 1 } else if kind == 4 { h } else { d }, if kind >= 6 { 1 } else { levels }];
         } else if name.starts_with("image_load") {
@@ -234,7 +263,7 @@ impl Native<'_> {
             for (k, x) in at.iter_mut().enumerate().take(COORDS[kind].min(3)) {
                 *x = if *a16 { (self.lane_word(k / 2, addr)? >> (16 * (k & 1)) & 0xffff) as i32 } else { self.lane_word(k, addr)? as i32 };
             }
-            if let Some(n) = seen(*dim, ImageOp::Load, tag) {
+            if slot != 0 && let Some(n) = seen(*dim, ImageOp::Load, tag) {
                 at[n..].fill(0);
                 out = std::array::from_fn(|c| fetched(slot, c as u32, at, uint));
             }
@@ -271,7 +300,7 @@ impl Native<'_> {
             if mods.lod {
                 more += level_term(LOD, c[COORDS[kind]]);
             }
-            if let Some(n) = seen(*dim, ImageOp::Sample, tag) {
+            if (slot != 0 || !mods.compare) && let Some(n) = seen(*dim, ImageOp::Sample, tag) {
                 let mut at = [c[0], c[1], c[2]];
                 if kind == 3 && n == 3 {
                     // Cube: face coordinates run over 1..2, eight faces a slice.
