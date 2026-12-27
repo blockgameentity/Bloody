@@ -229,3 +229,20 @@ fn dropped_guard_submit_does_not_stall_retirement() {
     assert_eq!(*log.lock(), ["unlist", "free"]);
 }
 
+
+/// (g) Retired while a compute submission is past its guard begin and has no value yet: compute has no
+/// margin, so the thing waits for the value that submission is about to get.
+#[test]
+fn a_retire_during_a_compute_issue_waits_for_that_submission() {
+    let _serial = crate::test_serial::lock();
+    reset_for_test();
+    note_compute_issued(5);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = begin_guard_submit(true);
+    retire(Box::new(Flag(Arc::clone(&dropped))));
+    guard.finish_issued(6);
+    release_with_compute(MARGIN, 5);
+    assert!(!dropped.load(Relaxed), "compute submission 6 may name it");
+    release_with_compute(MARGIN, 6);
+    assert!(dropped.load(Relaxed));
+}

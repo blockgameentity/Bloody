@@ -355,7 +355,7 @@ impl Recorder {
     pub fn new_compute(device: std::sync::Arc<Device>, slots: u32) -> Result<Recorder, String> {
         let ring = Ring::new_compute(device, slots)?;
         let timeline = std::sync::Arc::new(Timeline::new(ring.device())?);
-        Recorder::assemble(ring, timeline, slots as usize, 1, true)
+        Recorder::assemble(ring, timeline, slots as usize, banks::compute_depth(), true)
     }
 
     /// Shared handle to this recorder's timeline semaphore for lock-free

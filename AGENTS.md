@@ -674,6 +674,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   other lists of 64+ commands. Same calls a buffer (mock test). Read `exec_phase.record` and `record_inplace.*`. `docs/status/record-inplace-2026-12-27.md`.
 - **Async compute with real work (w266, 2026-12-25): 6.5-10 % slower at the same scene, and it lost the device (Xid 13/109/31). Off; do not rerun
   before the fault and the label-wait cycle are explained.** `docs/status/w259-w264-scene-aligned-2026-12-25.md`.
+  **Explained since (2026-12-27, CPU only, not loaded):** the fault is most likely the memory freed by its last owner (`86b9a0d93`); the hold
+  timeouts at 08:11:01 were the age of a queue's run of holds (`403e0a49a`); the compute ring held one submission, so the release worker of
+  both queues waited for each to finish (28.7 ms/frame of `slot_wait`). The compute ring is now as deep as graphics (only with
+  `VICTORY_ASYNC_COMPUTE=1`; `VICTORY_ASYNC_COMPUTE_DEPTH=1` = old). The next load is a test for faults first.
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
   through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
   backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).

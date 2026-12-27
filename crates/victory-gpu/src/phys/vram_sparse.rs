@@ -48,9 +48,14 @@ pub(super) fn order_mark() -> [u64; 2] {
 /// recorded on title worker threads (`remap::MARGIN / 2`, completing well before `TileLease` frees
 /// the slab slot at `remap::MARGIN`).
 pub(super) fn unbind_mark() -> [u64; 2] {
-    let [gfx, compute] = order_mark();
-    let margin = crate::remap::MARGIN / 2;
-    [gfx.saturating_add(margin), compute.saturating_add(margin)]
+    unbind_mark_from(order_mark())
+}
+
+/// The margin is in graphics submissions, as in `remap`. The compute lane gets only what it issued: with
+/// `VICTORY_ASYNC_COMPUTE=1` it can stop submitting, and a mark ahead of it was then never reached, so the
+/// pages stayed bound after `TileLease` had given their slot away.
+fn unbind_mark_from([gfx, compute]: [u64; 2]) -> [u64; 2] {
+    [gfx.saturating_add(crate::remap::MARGIN / 2), compute]
 }
 
 fn order_completed() -> [u64; 2] {
@@ -152,6 +157,23 @@ pub(crate) fn extend(first: &Place, end: u64, mut hold: impl FnMut(&Place)) -> u
         EXTENDED.fetch_add(1, Relaxed);
     }
     found.len() as u32
+}
+
+#[cfg(test)]
+mod unbind_mark_tests {
+    use super::unbind_mark_from;
+    use victory_vulkan::sparse_window::order::reached;
+
+    #[test]
+    fn an_idle_compute_lane_does_not_keep_an_unbind_waiting() {
+        let margin = crate::remap::MARGIN / 2;
+        let mark = unbind_mark_from([100, 7]);
+        // Graphics runs on; compute finished what it had and submits no more.
+        assert!(reached(mark, [100 + margin, 7]));
+        assert!(!reached(mark, [100 + margin, 6]), "work in flight is waited for");
+        assert!(!reached(mark, [100, 7]), "the graphics margin stays");
+        assert_eq!(unbind_mark_from([0, 0]), [margin, 0]);
+    }
 }
 
 #[cfg(test)]

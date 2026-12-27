@@ -301,8 +301,12 @@ pub(crate) fn retire(thing: Box<dyn Send>) {
 
 fn push(thing: Deferred, bytes: u64) {
     let due_gfx = ISSUED.load(Relaxed) + margin();
-    let due_compute = COMPUTE_ISSUED.load(Relaxed);
     let mut retired = RETIRED.lock();
+    // Compute has no margin, and a submission between its guard begin and its issue has no value yet: it
+    // gets the next one (one turn at a time).
+    let pre = GUARD_PHASE.lock();
+    let due_compute = COMPUTE_ISSUED.load(Relaxed) + pre[1];
+    drop(pre);
     let gate = crate::record::xqueue::gate();
     retired.push(Entry { due_gfx, due_compute, bytes, gate, thing });
     if retired.len() == DEFERRED_WARN {

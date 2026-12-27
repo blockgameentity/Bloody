@@ -31,6 +31,18 @@ pub(super) fn depth_from_env() -> usize {
     crate::overlap::policy().depth
 }
 
+/// Banks of the async compute ring (`VICTORY_ASYNC_COMPUTE=1`): those of graphics. It had one, so every compute
+/// submission waited for the one before to finish on the GPU, on the release worker that issues *both* queues
+/// (w266: 28.7 ms/frame of `slot_wait`). `VICTORY_ASYNC_COMPUTE_DEPTH=<n>` lowers it (`=1` = that); never deeper
+/// than graphics, whose depth is what makes fences and writes honest (`crate::overlap`).
+pub(super) fn compute_depth() -> usize {
+    compute_depth_of(depth_from_env(), std::env::var("VICTORY_ASYNC_COMPUTE_DEPTH").ok().as_deref())
+}
+
+fn compute_depth_of(graphics: usize, wanted: Option<&str>) -> usize {
+    wanted.and_then(|v| v.trim().parse::<usize>().ok()).map_or(graphics, |n| n.clamp(1, graphics.max(1)))
+}
+
 /// The first slot of `bank` for banks `width` wide.
 pub(super) fn base_of(bank: usize, width: usize) -> usize {
     bank * width
@@ -132,7 +144,22 @@ impl Recorder {
 
 #[cfg(test)]
 mod tests {
-    use super::{base_of, range_of, rotation, wait_value};
+    use super::{base_of, compute_depth_of, range_of, rotation, wait_value};
+
+    #[test]
+    fn the_compute_ring_is_as_deep_as_graphics_and_never_deeper() {
+        assert_eq!(compute_depth_of(16, None), 16);
+        assert_eq!(compute_depth_of(16, Some("1")), 1);
+        assert_eq!(compute_depth_of(16, Some("4")), 4);
+        assert_eq!(compute_depth_of(16, Some("0")), 1);
+        assert_eq!(compute_depth_of(16, Some("x")), 16);
+        // A rolled-back graphics ring keeps compute at one: fences are told early there.
+        assert_eq!(compute_depth_of(1, None), 1);
+        assert_eq!(compute_depth_of(1, Some("8")), 1);
+        // w266: the lane's k-th submission waited for k-1. At depth it waits for none of the first 16.
+        assert_eq!(waits(1, 64, &[1; 4]), vec![0, 1, 2, 3]);
+        assert_eq!(waits(compute_depth_of(16, None), 64, &[1; 18])[15..], [0, 1, 2]);
+    }
 
     /// Replays the bookkeeping of `subs` submissions (lists each) and returns
     /// the value each one waited for before recording.
