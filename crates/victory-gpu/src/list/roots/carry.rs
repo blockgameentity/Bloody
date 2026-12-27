@@ -44,6 +44,8 @@ impl Slot {
 
 type Chunk = OnceLock<Box<[Slot]>>;
 
+static NEXT_RECORDING: AtomicU64 = AtomicU64::new(1);
+
 /// An append-only log with one writer.
 ///
 /// A push takes no lock on purpose. It runs right after a 1 KiB slice went into the write-combined
@@ -52,6 +54,7 @@ type Chunk = OnceLock<Box<[Slot]>>;
 /// Chunks never move, so an entry below `len` stays readable while the writer appends.
 pub(super) struct History {
     len: AtomicUsize,
+    recording: AtomicU64,
     prefix: [Slot; INLINE],
     overflow: OnceLock<Box<[Chunk; CHUNKS]>>,
 }
@@ -67,6 +70,7 @@ impl History {
     pub(super) fn new() -> Self {
         Self {
             len: AtomicUsize::new(0),
+            recording: AtomicU64::new(NEXT_RECORDING.fetch_add(1, Relaxed)),
             prefix: [const { Slot::new() }; INLINE],
             overflow: OnceLock::new(),
         }
@@ -93,6 +97,12 @@ impl History {
         self.len.store(n + 1, Release);
     }
 
+    /// Unique id of the current recording since the last [`History::clear`].
+    #[inline]
+    pub(super) fn recording(&self) -> u64 {
+        self.recording.load(Relaxed)
+    }
+
     fn extend(&self, out: &mut Vec<(u32, u64)>) {
         let n = self.len.load(Acquire);
         out.reserve(n);
@@ -108,6 +118,7 @@ impl History {
 
     /// Forgets the entries and keeps the chunks.
     pub(super) fn clear(&self) {
+        self.recording.store(NEXT_RECORDING.fetch_add(1, Relaxed), Relaxed);
         self.len.store(0, Release);
     }
 }
