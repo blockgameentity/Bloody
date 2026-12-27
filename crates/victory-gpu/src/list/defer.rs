@@ -270,7 +270,7 @@ pub(super) fn drain(this: This, reason: DrainReason) {
 
 #[cfg(test)]
 #[path = "defer_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 mod fast_path_tests {

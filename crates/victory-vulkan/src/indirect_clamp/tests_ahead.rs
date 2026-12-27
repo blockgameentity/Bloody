@@ -193,11 +193,11 @@ fn pre_tight_skips_image_and_query_ops_but_keeps_buffer_writes() {
     for cmd in &no_write {
         let mut tight = Ahead::with_tight(true, true, true);
         tight.drain(None, false);
-        assert_eq!(waits(&mut tight, std::slice::from_ref(cmd), &[record(0x100)]), None, "{cmd:?} must not drain with tight");
+        assert!(waits(&mut tight, std::slice::from_ref(cmd), &[record(0x100)]).is_none(), "{} must not drain with tight", cmd.name());
 
         let mut plain = Ahead::with_tight(true, true, false);
         plain.drain(None, false);
-        assert!(waits(&mut plain, std::slice::from_ref(cmd), &[record(0x100)]).is_some(), "{cmd:?} drains without tight");
+        assert!(waits(&mut plain, std::slice::from_ref(cmd), &[record(0x100)]).is_some(), "{} drains without tight", cmd.name());
     }
 
     let must_drain = [
@@ -211,7 +211,7 @@ fn pre_tight_skips_image_and_query_ops_but_keeps_buffer_writes() {
     for cmd in &must_drain {
         let mut tight = Ahead::with_tight(true, true, true);
         tight.drain(None, false);
-        assert!(waits(&mut tight, std::slice::from_ref(cmd), &[record(0x100)]).is_some(), "{cmd:?} must still drain with tight");
+        assert!(waits(&mut tight, std::slice::from_ref(cmd), &[record(0x100)]).is_some(), "{} must still drain with tight", cmd.name());
     }
 }
 
@@ -227,7 +227,7 @@ fn pre_tight_copy_post_clears_transfer_only() {
     tight.drain(None, false);
     tight.work_with(&copy_mem, &|_| true);
     tight.copy_post();
-    assert_eq!(tight.drain(Some(&[record(0x100)]), false), None);
+    assert!(tight.drain(Some(&[record(0x100)]), false).is_none());
 
     // Without tight, copy_post is a no-op so TRANSFER remains dirty.
     let mut plain = Ahead::with_tight(true, true, false);

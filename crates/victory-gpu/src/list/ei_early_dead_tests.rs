@@ -89,7 +89,7 @@ fn run_stream(seed: u64, on: bool) -> (Vec<String>, u64, u64) {
         .stream()
         .commands()
         .iter()
-        .map(|c| format!("{c:?}"))
+        .map(super::defer::tests::line)
         .collect();
     let asked = super::asked_ever().1 - asked_before;
     let notes_delta = counter("vram_tiles.args_host.notes") - notes_before;

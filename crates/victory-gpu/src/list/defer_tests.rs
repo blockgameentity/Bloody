@@ -20,7 +20,7 @@ fn free(l: This) {
     drop(unsafe { Box::from_raw(l.cast_mut().cast::<List>()) });
 }
 
-fn line(c: &Command) -> String {
+pub(in crate::list) fn line(c: &Command) -> String {
     match c {
         Command::Barrier(bs) => bs
             .iter()
