@@ -9,7 +9,7 @@
 //! | key | signal |
 //! |---|---|
 //! | `first_present` | first `frame presented` line |
-//! | `mesh_pipelines` | builds of both `MS_VS_Transform*` and `PS_DeferredTextured*` confirmed by shader stats, slow compiles or completed graphics waits |
+//! | `mesh_pipelines` | builds of both `MS_VS_Transform*` and `PS_DeferredTextured*` confirmed by shader stats, slow compiles or completed graphics waits; or in warm binary-cache runs, a multi-target G-buffer `mesh:`+`pixel:` `hot-pipeline|g|` line backed by `store prefetch: finished` (`prelinked > 0`) or a completed `mesh:` graphics wait |
 //! | `indirect_nonzero` | `execute_indirect non-zero telemetry` (every 10 s) or `[INDIRECT AUDIT] draw_indirect` first shows non-zero draw args (`total_draw`/`total_indexed`) |
 //! | `lit` | proxy: after both of the above, the first `frame presented` line with `drawn >= LIT_DRAWN` (a frame with the world's draws; no lighting target is read here) |
 //! | `queue_drained` | `compile queue depth` (10 s, `victory-gpu`) at or under `QUEUE_LOW` after a deeper sample; for logs without it, the first 10 s window with few null-bind warnings after a busy one |
@@ -134,6 +134,9 @@ pub struct Detector {
     buckets: BTreeMap<u64, Bucket>,
     saw_ms: bool,
     saw_ps: bool,
+    saw_gbuffer_mesh: bool,
+    saw_prelinked: bool,
+    saw_mesh_made: bool,
     deep_queue: bool,
     last_read: Option<(f64, u64)>,
     busy_nulls: bool,
@@ -184,6 +187,28 @@ impl Detector {
             self.saw_ps |= line.contains("PS_DeferredTextured");
             if self.saw_ms && self.saw_ps {
                 self.hit("mesh_pipelines", t, "pipeline names");
+            } else if line.contains("pipeline-wait|made|")
+                && line.contains("|hot-pipeline|g|")
+                && has_mesh_stage(line)
+            {
+                self.saw_mesh_made = true;
+                if self.saw_gbuffer_mesh {
+                    self.hit("mesh_pipelines", t, "warm mesh+gbuffer");
+                }
+            }
+        } else if line.contains("hot-pipeline|g|") && !line.contains("pipeline-wait") {
+            if is_gbuffer_mesh_hot_pipeline(line) {
+                self.saw_gbuffer_mesh = true;
+                if self.saw_prelinked || self.saw_mesh_made {
+                    self.hit("mesh_pipelines", t, "warm mesh+gbuffer");
+                }
+            }
+        } else if line.contains("store prefetch: finished") {
+            if kv(line, " prelinked=").is_some_and(|n| n > 0) {
+                self.saw_prelinked = true;
+                if self.saw_gbuffer_mesh {
+                    self.hit("mesh_pipelines", t, "warm mesh+gbuffer");
+                }
             }
         } else if line.contains("execute_indirect non-zero telemetry") {
             let nz = |k| pair(line, k).map_or(0, |(n, _)| n);
@@ -279,6 +304,31 @@ fn kv(line: &str, marker: &str) -> Option<u64> {
     let at = line.find(marker)? + marker.len();
     let digits: String = line[at..].chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
+}
+
+/// Whether a `hot-pipeline|g|` line names a mesh stage (`|mesh:` or `,mesh:`).
+fn has_mesh_stage(line: &str) -> bool {
+    line.contains("|mesh:") || line.contains(",mesh:")
+}
+
+/// Whether a `hot-pipeline|g|<colors>|<depth>|<topo>|<elems>|<shaders>` token
+/// describes a multi-target (G-buffer, >= 4 color targets + depth) mesh+pixel pipeline.
+fn is_gbuffer_mesh_hot_pipeline(line: &str) -> bool {
+    let Some(rest) = line.split_once("hot-pipeline|g|").map(|(_, r)| r) else {
+        return false;
+    };
+    let tok = rest.split_whitespace().next().unwrap_or("");
+    let mut parts = tok.split('|');
+    let Some(colors) = parts.next() else { return false };
+    let Some(depth) = parts.next() else { return false };
+    let Some(_topo) = parts.next() else { return false };
+    let Some(_elems) = parts.next() else { return false };
+    let Some(shaders) = parts.next() else { return false };
+    colors.split(',').filter(|c| !c.is_empty()).count() >= 4
+        && !depth.is_empty()
+        && depth != "-"
+        && shaders.contains("mesh:")
+        && shaders.contains("pixel:")
 }
 
 /// `marker<K>/<N>`.

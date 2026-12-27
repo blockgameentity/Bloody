@@ -1,25 +1,40 @@
 //! The stage timer: [`time`] returns a guard that records its duration into
 //! the histogram of its stage and thread when dropped.
 
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
 use super::{HISTS, Stage, clock, crit, dump, rows};
 
-/// Wall timers of the hot stages: on unless `VICTORY_STAGE_TIMERS=0` (also
-/// `off`/`false`/`no`). Off, [`time`] reads no clock and records no histogram
-/// sample, so every `t.<stage>.*` row stays empty; counts, rings, imports,
-/// providers and the dump are untouched, and nothing but those rows reads a
-/// timer, so correctness does not depend on them.
-fn timers_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_timers(std::env::var("VICTORY_STAGE_TIMERS").ok().as_deref()))
+const MODE_UNINIT: u8 = 0;
+const MODE_OFF: u8 = 1;
+const MODE_WALL: u8 = 2;
+const MODE_CPU: u8 = 3;
+
+/// Single relaxed byte combining `dump::ensure()`, `VICTORY_STAGE_TIMERS`
+/// (on unless `0`/`off`/`false`/`no`), and `VICTORY_STAGE_TIMERS=cpu`.
+static MODE: AtomicU8 = AtomicU8::new(MODE_UNINIT);
+
+#[inline]
+fn mode() -> u8 {
+    match MODE.load(Relaxed) {
+        MODE_UNINIT => init_mode(),
+        m => m,
+    }
 }
 
-/// `VICTORY_STAGE_TIMERS=cpu`: every timer reads this thread's CPU time instead of the wall clock (a syscall each,
-/// ~0.3 us: a diagnostic, not a default). On a machine with more runnable threads than cores a wall timer counts
-/// the time a thread waited to run again; w103 (load 45 on 28 threads): `table_stamp` p50 9 us, mean 22 us, and
-/// the five job threads' CPU 46 ms/frame in all against 27 ms/frame of that one timer.
-fn cpu_timers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_STAGE_TIMERS").is_ok_and(|v| v.trim() == "cpu"))
+#[cold]
+fn init_mode() -> u8 {
+    dump::ensure();
+    let val = std::env::var("VICTORY_STAGE_TIMERS").ok();
+    let m = if !parse_timers(val.as_deref()) {
+        MODE_OFF
+    } else if val.as_deref().is_some_and(|v| v.trim() == "cpu") {
+        MODE_CPU
+    } else {
+        MODE_WALL
+    };
+    MODE.store(m, Relaxed);
+    m
 }
 
 fn thread_cpu_ns() -> u64 {
@@ -34,33 +49,43 @@ fn parse_timers(value: Option<&str>) -> bool {
 }
 
 /// Records the time from now to its drop into `stage`, for this thread.
+///
+/// Compact layout (24 B, down from 48 B): `kind` encodes off/wall/cpu and
+/// `crit_mode` caches `crit::mode_code(stage)` so drop avoids re-dispatching.
 pub struct Timer {
     stage: Stage,
-    /// A [`clock`] reading; `None` when stage timers are off: nothing is read or recorded.
-    began: Option<u64>,
-    /// `VICTORY_STAGE_TIMERS=cpu`: this thread's CPU time at the start (`began` is then `None`).
-    cpu: Option<u64>,
-    /// `VICTORY_CRIT_PATH`: the critical-path recorder's begin time (0 = not recorded).
-    crit: u64,
+    kind: u8,
+    crit_mode: u8,
     /// `VICTORY_HOOK_PMC`: this table stamp is a sample.
     pmc: bool,
+    /// A [`clock`] reading (`MODE_WALL`) or thread CPU ns (`MODE_CPU`).
+    began: u64,
+    /// `VICTORY_CRIT_PATH`: the critical-path recorder's begin time (0 = not recorded).
+    crit: u64,
 }
 
+#[inline]
 pub fn time(stage: Stage) -> Timer {
-    dump::ensure();
-    let mut timer = Timer::start(stage, timers_enabled());
-    timer.crit = crit::begin(stage);
+    let m = mode();
+    let (began, kind) = match m {
+        MODE_WALL => (clock::now(), MODE_WALL),
+        MODE_CPU => (thread_cpu_ns(), MODE_CPU),
+        _ => (0, MODE_OFF),
+    };
+    let (crit, crit_mode) = crit::begin(stage);
     // Last here and first in the drop: the clocks are not the stamp's.
-    timer.pmc = matches!(stage, Stage::TableStamp) && victory_core::hook_pmc::table_begin();
-    timer
+    let pmc = matches!(stage, Stage::TableStamp) && victory_core::hook_pmc::table_begin();
+    Timer { stage, kind, crit_mode, pmc, began, crit }
 }
 
 impl Timer {
     fn start(stage: Stage, enabled: bool) -> Self {
-        if enabled && cpu_timers() {
-            return Self { stage, began: None, cpu: Some(thread_cpu_ns()), crit: 0, pmc: false };
+        if !enabled {
+            return Self { stage, kind: MODE_OFF, crit_mode: crit::MODE_NONE, pmc: false, began: 0, crit: 0 };
         }
-        Self { stage, began: enabled.then(clock::now), cpu: None, crit: 0, pmc: false }
+        let kind = if mode() == MODE_CPU { MODE_CPU } else { MODE_WALL };
+        let began = if kind == MODE_CPU { thread_cpu_ns() } else { clock::now() };
+        Self { stage, kind, crit_mode: crit::MODE_NONE, pmc: false, began, crit: 0 }
     }
 
     /// Ends the sample without waiting for the drop.
@@ -74,14 +99,14 @@ impl Drop for Timer {
             victory_core::hook_pmc::table_end();
         }
         if self.crit != 0
-            && let Some(mode) = crit::mode(self.stage)
+            && let Some(mode) = crit::mode_from_code(self.crit_mode)
         {
             victory_core::critpath::stage_end(self.stage as u16, self.crit, mode);
         }
-        if let Some(began) = self.began {
-            record(self.stage, clock::ns_since(began));
-        } else if let Some(began) = self.cpu {
-            record(self.stage, thread_cpu_ns().saturating_sub(began));
+        match self.kind {
+            MODE_WALL => record(self.stage, clock::ns_since(self.began)),
+            MODE_CPU => record(self.stage, thread_cpu_ns().saturating_sub(self.began)),
+            _ => {}
         }
     }
 }
@@ -181,9 +206,17 @@ mod tests {
     #[test]
     fn disabled_stage_skips_the_clock_without_changing_global_settings() {
         let t = Timer::start(Stage::PlacedMap, false);
-        assert!(t.began.is_none());
+        assert_eq!(t.kind, MODE_OFF);
         drop(t);
-        assert!(Timer::start(Stage::PlacedMap, true).began.is_some());
+        assert_ne!(Timer::start(Stage::PlacedMap, true).kind, MODE_OFF);
+    }
+
+    #[test]
+    fn timer_layout_is_compact_and_crit_mode_round_trips() {
+        assert_eq!(std::mem::size_of::<Timer>(), 24);
+        assert_eq!(crit::mode_from_code(crit::mode_code(Stage::Readable)), None);
+        assert_eq!(crit::mode_from_code(crit::mode_code(Stage::TableStamp)), Some(victory_core::critpath::StageMode::Burst));
+        assert_eq!(crit::mode_from_code(crit::mode_code(Stage::Submit)), Some(victory_core::critpath::StageMode::Exact));
     }
 
     /// ns per timer, start to drop: `Instant` and a locked record (before) against [`Timer`].

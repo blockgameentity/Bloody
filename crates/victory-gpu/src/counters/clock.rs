@@ -4,10 +4,15 @@
 //! `VICTORY_STAGE_TIMERS=instant`) it is [`Instant`] itself.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-/// Nanoseconds per tick as a 32.32 fixed-point number; `None`: ticks are
-/// already nanoseconds since [`base`].
+/// Sentinel stored in [`SCALE_FAST`] when ticks are nanoseconds since [`base`].
+const INSTANT_SENTINEL: u64 = u64::MAX;
+
+/// Nanoseconds per tick as a 32.32 fixed-point number; `0` = uninitialized,
+/// `INSTANT_SENTINEL` = [`Instant`] fallback. One relaxed load on the hot path.
+static SCALE_FAST: AtomicU64 = AtomicU64::new(0);
 static SCALE: OnceLock<Option<u64>> = OnceLock::new();
 
 fn base() -> Instant {
@@ -15,13 +20,25 @@ fn base() -> Instant {
     *BASE.get_or_init(Instant::now)
 }
 
+#[inline]
 fn scale() -> Option<u64> {
-    *SCALE.get_or_init(|| {
+    match SCALE_FAST.load(Relaxed) {
+        0 => init_scale(),
+        INSTANT_SENTINEL => None,
+        m => Some(m),
+    }
+}
+
+#[cold]
+fn init_scale() -> Option<u64> {
+    let s = *SCALE.get_or_init(|| {
         if std::env::var("VICTORY_STAGE_TIMERS").is_ok_and(|v| v.trim() == "instant") {
             return None;
         }
         calibrate()
-    })
+    });
+    SCALE_FAST.store(s.unwrap_or(INSTANT_SENTINEL), Relaxed);
+    s
 }
 
 /// An opaque reading; only [`ns_since`] gives it a meaning.

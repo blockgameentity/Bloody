@@ -157,3 +157,56 @@ fn null_binds_are_split_by_bind_point() {
     assert_eq!((m.series[0].null_binds, m.series[0].null_graphics), (901, 1));
     assert!(m.lines().iter().any(|l| l.contains(" 1/900 ")), "{:?}", m.lines());
 }
+
+#[test]
+fn warm_binary_cache_reaches_mesh_pipelines_and_lit_without_shader_names() {
+    let m = feed(&[
+        (0, "start"),
+        (1, &fp(1, 0, 0)),
+        // UI/key-art single-target vertex pipeline must not trigger mesh_pipelines.
+        (2, "hot-pipeline|g|37|-|4|-|vertex:5fdfc8d9993a7b3b,pixel:a65d3d1c7388e353"),
+        (3, "store prefetch: finished planned=1894 done=1894 imported=1894 prelinked=1894 reused=4 missed=0 ms=2693"),
+        // Refused/open/compute lines must never trigger mesh_pipelines.
+        (4, "pipeline-wait-open|0|1|0|PS_LinearDepthOpaque|hot-pipeline|g|43,37,37,37,83,37|130|4|-|mesh:1,pixel:2"),
+        (5, "pipeline-wait|refused|1|1|0|0|1|PS_LinearDepthOpaque|hot-pipeline|g|43,37,37,37,83,37|130|4|-|mesh:1,pixel:2"),
+        (6, "hot-pipeline|c|40e9956a6e4ab26a"),
+        // Still UI only: should not have triggered yet.
+        (7, "hot-pipeline|g|43|-|4|-|vertex:e889e5f756f244a9,pixel:520165cab97ecb20"),
+        // Multi-target G-buffer mesh+pixel pipeline bound from prelinked warm cache.
+        (13, "hot-pipeline|g|43,37,37,37,83,37|130|4|-|mesh:be45bb1201a39982,pixel:9e93b8cb9fa4a3a8"),
+        (23, "execute_indirect non-zero telemetry frame=12287 window_s=10 total_mesh=30382/457738 total_indexed=825/13140 total_dispatch=9716/169774 total_draw=65/44660"),
+        (24, &fp(12290, 4000, 3990)),
+    ]);
+    let mp = m.get("mesh_pipelines").expect("warm cache mesh_pipelines");
+    assert_eq!((mp.t, mp.via), (13.0, "warm mesh+gbuffer"));
+    let lit = m.get("lit").expect("warm cache lit");
+    assert_eq!((lit.t, lit.frame), (24.0, 12290));
+}
+
+#[test]
+fn warm_binary_cache_mesh_wait_without_prefetch_confirms_gbuffer_mesh() {
+    let m = feed(&[
+        (0, "start"),
+        (10, "hot-pipeline|g|43,37,37,37,83,37|130|4|-|mesh:be45bb1201a39982,pixel:9e93b8cb9fa4a3a8"),
+        // Without prefetch or a completed mesh wait, hot-pipeline request alone does not confirm.
+        (11, "execute_indirect non-zero telemetry frame=100 window_s=10 total_draw=1/10 total_indexed=0/1"),
+        (12, &fp(101, 500, 500)),
+        (14, "pipeline-wait|made|0|1|0|0|0|PS_LinearDepthOpaque|hot-pipeline|g||124|4|-|mesh:f868a5be2b5d5aae,pixel:1a149a53da0696b6"),
+        (15, &fp(102, 500, 500)),
+    ]);
+    assert_eq!(m.get("mesh_pipelines").map(|h| h.t), Some(14.0));
+    assert_eq!(m.get("lit").map(|h| h.t), Some(15.0));
+}
+
+#[test]
+fn warm_ui_only_with_prelink_does_not_reach_mesh_or_lit() {
+    let m = feed(&[
+        (0, "start"),
+        (1, "store prefetch: finished planned=17 done=17 imported=17 prelinked=17 reused=0 missed=0 ms=50"),
+        (2, "hot-pipeline|g|37|-|4|-|vertex:5fdfc8d9993a7b3b,pixel:a65d3d1c7388e353"),
+        (3, "execute_indirect non-zero telemetry frame=50 window_s=10 total_draw=1/10 total_indexed=0/1"),
+        (4, &fp(51, 500, 500)),
+    ]);
+    assert!(m.get("mesh_pipelines").is_none());
+    assert!(m.get("lit").is_none());
+}

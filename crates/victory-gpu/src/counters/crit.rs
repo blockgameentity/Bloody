@@ -2,29 +2,44 @@
 
 use super::{STAGE_NAMES, Stage};
 
-/// How a stage is written to the trace (`None`: not at all). Exact spans are the single big hooks (a submit, a
+pub(super) const MODE_NONE: u8 = 0;
+pub(super) const MODE_BURST: u8 = 1;
+pub(super) const MODE_EXACT: u8 = 2;
+
+/// How a stage is written to the trace (`MODE_NONE`: not at all). Exact spans are the single big hooks (a submit, a
 /// slot wait); the table stamps of a job are one apportioned burst. The inner stages of those (`stamp`,
 /// `view_decode`...) are left out: they are inside a recorded one, and millions a run.
-pub(super) fn mode(stage: Stage) -> Option<victory_core::critpath::StageMode> {
+#[inline]
+pub(super) fn mode_code(stage: Stage) -> u8 {
     use Stage::*;
-    use victory_core::critpath::StageMode::{Burst, Exact};
     match stage {
-        TableStamp => Some(Burst),
+        TableStamp => MODE_BURST,
         Import | Texture | Publish | Submit | SubmitLock | SlotWait | Execute | TimelineWait | FenceBlock | PipeWait | Present
-        | GpuDetile => Some(Exact),
+        | GpuDetile => MODE_EXACT,
+        _ => MODE_NONE,
+    }
+}
+
+#[inline]
+pub(super) fn mode_from_code(code: u8) -> Option<victory_core::critpath::StageMode> {
+    match code {
+        MODE_BURST => Some(victory_core::critpath::StageMode::Burst),
+        MODE_EXACT => Some(victory_core::critpath::StageMode::Exact),
         _ => None,
     }
 }
 
-/// The begin time of `stage`'s span, or 0 when it is not recorded (or the recorder is off).
+/// The begin time and mode code of `stage`'s span (`(0, MODE_NONE)` when not recorded or off).
 #[inline]
-pub(super) fn begin(stage: Stage) -> u64 {
-    if mode(stage).is_none() {
-        return 0;
+pub(super) fn begin(stage: Stage) -> (u64, u8) {
+    let code = mode_code(stage);
+    if code == MODE_NONE {
+        return (0, MODE_NONE);
     }
-    let begin = match mode(stage) {
-        Some(victory_core::critpath::StageMode::Exact) => victory_core::critpath::stage_begin_exact(),
-        _ => victory_core::critpath::stage_begin(),
+    let begin = if code == MODE_EXACT {
+        victory_core::critpath::stage_begin_exact()
+    } else {
+        victory_core::critpath::stage_begin()
     };
     if begin != 0 {
         static NAMES_SENT: std::sync::Once = std::sync::Once::new();
@@ -34,5 +49,5 @@ pub(super) fn begin(stage: Stage) -> u64 {
             }
         });
     }
-    begin
+    (begin, code)
 }
