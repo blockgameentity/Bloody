@@ -25,6 +25,7 @@ fn main() {
         "taint_tail.blood",
         "heap_scan.blood",
         "bitmap_scan.blood",
+        "root_scan.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

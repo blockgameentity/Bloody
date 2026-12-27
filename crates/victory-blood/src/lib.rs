@@ -13,6 +13,7 @@ pub mod walk_memo;
 pub mod taint_tail;
 pub mod heap_scan;
 pub mod bitmap_scan;
+pub mod root_scan;
 
 use victory_formats::texture::{Layout, WalkInput};
 

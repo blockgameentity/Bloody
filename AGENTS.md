@@ -800,6 +800,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   (by 64 KiB page, one line each, 32 KiB) before the 16 of `ROOT_LAST`. Bench, a flush of 8 addresses: over 40 allocations 7,227 -> 3,522 instructions (4,036 -> 2,036 cycles); over 8 about -9 % instructions and no fewer cycles; with the import
   tables changing every 5 flushes -4 %. Same words as without it (test). About 3,000 instructions a flush are left that it does not touch. Read `roots.wide_{hit,miss}` and `perf crit job hook list_record.execute_indirect.flush`,
   `list_record.dispatch.roots`. `resource/root_ranges.rs`; bench `bench_flush_instructions`.
+- **`VICTORY_BLOOD_ROOT_SCAN` (2026-12-27, default on, `=0` = the old walk; runtime, no warm, CPU-proved only, never loaded):** the 16 import ranges a thread keeps for root arguments are looked at all at once
+  (`blood/kernels/root_scan.blood`, AVX2), a flush in one call. Bench of a whole flush: 1.6-5.8 times faster over 4 to 14 ranges, about the same over one. Not used where `VICTORY_ROOT_WORD_REUSE=1` or `VICTORY_ROOT_RANGES_WIDE=1` ask first (they
+  look one address at a time). Read `perf crit job hook list_record.execute_indirect.flush` and `list_record.dispatch.roots`. `resource/root_last.rs`, `resource/root_resolve.rs`.
 - **`VICTORY_EI_EARLY_DEAD=1`, `VICTORY_TILES_OWNS_GEN=1` (2026-12-27, off, runtime, no warm, CPU-proved only, never loaded):** the first lets a dead compute `ExecuteIndirect` with no count buffer (429 of 1,312 calls a frame in w423) leave before its
   arguments are looked at; the second gives `list/ei_notes.rs` a generation that moves only when the set of tiled pages changes, not at each change of page protection (125,658 in w423). At most ~0.1-0.2 ms a frame of the path (computed). `span_memo` could use it too (`dd4329443`, held).
 - **Slot witnesses, read from w123 (2026-12-19, CPU-proved only; runtime switches, no warm).** w123: `table_stamp` 67-70 ms/frame over
