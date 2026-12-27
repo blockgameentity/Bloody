@@ -26,6 +26,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use victory_vulkan::stream::{Command, Stream};
 
+use super::noted_slots::Slots;
 use super::places::{place, set_place, size};
 use super::plan::Cover;
 use super::{PUBLISHED, bans, counters, shadow};
@@ -50,6 +51,8 @@ struct Noted {
 }
 
 static NOTES: RwLock<Option<FxHashMap<Place, Noted>>> = RwLock::new(None);
+/// Answers for `NOTES` without its lock.
+static SLOTS: Slots = Slots::new();
 static ANY: AtomicBool = AtomicBool::new(false);
 /// Places of other commands than indirect ones are noted: every command is looked at.
 static WIDE: AtomicBool = AtomicBool::new(false);
@@ -91,8 +94,14 @@ fn note_all(place: Place, address: u64, len: u64, stride: u64, count: u32, args:
         let key = (place.0, place.1 + i * stride);
         if !watch.as_ref().is_some_and(|w| if args { w.holds(at, len) } else { w.holds_large(at, len) }) {
             let other = |n: &Option<FxHashMap<Place, Noted>>| n.as_ref().and_then(|n| n.get(&key)).is_some_and(|n| n.address != at);
-            if held.as_deref().map_or_else(|| other(&NOTES.read()), other) {
-                held.get_or_insert_with(|| NOTES.write()).get_or_insert_default().remove(&key);
+            // Nearly every place is answered without the lock (`noted_slots.rs`).
+            if SLOTS.may_differ(key, at) && held.as_deref().map_or_else(|| other(&NOTES.read()), other) {
+                let notes = held.get_or_insert_with(|| NOTES.write()).get_or_insert_default();
+                // Another thread may have noted it anew while the lock was waited for.
+                if let Some(old) = notes.get(&key).map(|n| n.address).filter(|a| *a != at) {
+                    notes.remove(&key);
+                    SLOTS.left(key, old);
+                }
             }
             continue;
         }
@@ -102,6 +111,7 @@ fn note_all(place: Place, address: u64, len: u64, stride: u64, count: u32, args:
             FULL.fetch_add(1, Relaxed);
             continue;
         }
+        SLOTS.enter(key, old.map(|n| n.address), at);
         let before = old.filter(|n| n.address == at).map_or(0, |n| n.args);
         notes.insert(key, Noted { address: at, args: before.max(if args { len } else { 0 }) });
         noted += 1;
@@ -143,6 +153,7 @@ pub(crate) fn named(streams: &[Stream]) -> Named {
         // A thread may have noted one while the lock was waited for.
         if old() {
             *held = None;
+            SLOTS.clear();
             ANY.store(false, Relaxed);
             WIDE.store(false, Relaxed);
         }
@@ -243,3 +254,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
 #[cfg(test)]
 #[path = "tests_args.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "notes_bench.rs"]
+mod notes_bench;
