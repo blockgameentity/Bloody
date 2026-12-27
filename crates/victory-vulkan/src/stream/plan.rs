@@ -57,6 +57,7 @@ impl Stream {
         let reopen_dispatch = dispatch_reopen_enabled();
         let merge_same_target = crate::stream_opt::pass_merge::merge_same_target_enabled();
         let mut merge_skip_begin: Option<usize> = None;
+        let skip_empty = crate::stream_opt::pass_lean::enabled();
 
         let close_pass =
             |open: &mut crate::target_layout::OpenPass,
@@ -236,6 +237,20 @@ impl Stream {
                     reopen_pending = None;
                     if pass_open {
                         close_pass(&mut open, &mut seed, snapshot);
+                    }
+                    if skip_empty
+                        && crate::stream_opt::pass_lean::empty(&self.commands, command_index, crate::bisect::enabled)
+                    {
+                        // The recorder asks for the layouts whatever it then does.
+                        for (image, ..) in color.iter().chain(depth) {
+                            snapshot.peek(&mut seed, *image);
+                        }
+                        if crate::stream_opt::pass_lean::filled(command, |i| snapshot.get(i)) {
+                            (pass_open, last_begin) = (false, None);
+                            skipped_clears.clear();
+                            skip_cursor = 0;
+                            continue;
+                        }
                     }
                     let color_from: smallvec::SmallVec<[_; 8]> = color.iter().map(|(i, _, _)| snapshot.get(*i)).collect();
                     let depth_from = depth.map(|(i, _, _)| snapshot.get(i));

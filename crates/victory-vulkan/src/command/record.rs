@@ -456,6 +456,15 @@ impl CommandBuffer<'_> {
                 }
             }
         }
+        // `VICTORY_ATTACHMENTS_GENERAL`: transitions that are none any more fold as above.
+        if super::attach_general::rewrite(&mut images) {
+            let dropped = super::reduce::same_layout_images(&memory, &mut images);
+            crate::barrier_census::note_same_layout_dropped(dropped);
+            let folded = super::reduce::fold_same_layout(&mut memory, &mut images);
+            crate::barrier_census::note_same_layout_folded(folded);
+            super::reduce::globals(&mut memory);
+            reduce_memory_barriers(&mut memory);
+        }
         if memory.is_empty() && images.is_empty() {
             return;
         }

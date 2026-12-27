@@ -3,6 +3,7 @@
 
 pub(crate) mod binds;
 mod pass;
+pub(crate) mod pass_lean;
 pub(crate) mod pass_merge;
 
 pub use pass::{

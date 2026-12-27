@@ -3,7 +3,7 @@
 use super::*;
 
 /// `VICTORY_DISPATCH_REOPEN`, read once: recording and the layout plan ask it for every list.
-pub(super) fn dispatch_reopen_enabled() -> bool {
+pub(crate) fn dispatch_reopen_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0"))
 }

@@ -385,7 +385,7 @@ fn fuzz_over(rules: &[Rules], seed: u64, streams: u64, shape: impl Fn(&mut Rng, 
         for &r in rules {
             let live = record_lists(&lists, r, lap);
             assert!(live.epochs <= 64, "{}", live.epochs);
-            merged += live.merged;
+            merged += live.merged + live.skipped;
             let lost = broken(&t.commands, &t.accesses, &t.records, &live);
             if lost.is_empty() {
                 continue;
@@ -411,6 +411,16 @@ fn a_pass_that_goes_on_over_an_attachment_barrier_loses_nothing() {
     let on = |r| Rules { merge: true, ..r };
     let merged = fuzz_over(&[on(Rules::OLD), on(Rules::LEDGER), on(Rules::NEW)], seed, n, rebound);
     assert!(merged as u64 > n / 10, "{merged}");
+}
+
+/// `VICTORY_PASS_SKIP_EMPTY=1`: alone, over the ledger, with everything else and with the merge.
+#[test]
+fn a_pass_that_is_not_opened_loses_nothing() {
+    let (seed, n) = (0x6b1d_04e7_92aa_3c51, 12_000 * scale());
+    let on = |r| Rules { lean: true, ..r };
+    let skipped = fuzz_over(&[on(Rules::OLD), on(Rules::LEDGER), on(Rules::NEW)], seed, n, |_, t| t);
+    assert!(skipped as u64 > n / 10, "{skipped}");
+    fuzz_over(&[Rules { merge: true, exact: true, ..on(Rules::NEW) }], seed, n, rebound);
 }
 
 /// The title's shadow map: four binds of it, a barrier between each. One pass, and the barriers

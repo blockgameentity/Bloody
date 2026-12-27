@@ -17,7 +17,7 @@ use crate::indirect_clamp::gpu::Replay;
 use crate::indirect_clamp::{Barriers, Null, plan_joined};
 use crate::open_pass::OpenPass;
 use crate::stream::Command;
-use crate::stream_opt::{PendingBarriers, WorkStages, is_draw, is_pure_state, pass_merge};
+use crate::stream_opt::{PendingBarriers, WorkStages, is_draw, is_pure_state, pass_lean, pass_merge};
 use crate::target_layout::TargetWriter;
 
 /// Work ids from here on are clamp batches.
@@ -39,6 +39,8 @@ pub struct Rules {
     pub exact: bool,
     /// `VICTORY_MERGE_HELD_BARRIER=1`.
     pub merge: bool,
+    /// `VICTORY_PASS_SKIP_EMPTY=1`.
+    pub lean: bool,
     /// Indirect commands are clamped.
     pub clamp: bool,
 }
@@ -56,6 +58,7 @@ impl Rules {
         null: false,
         exact: false,
         merge: false,
+        lean: false,
         clamp: true,
     };
     /// The ledger and the clamp's rules.
@@ -77,6 +80,8 @@ pub struct Live {
     pub pass_of: HashMap<usize, usize>,
     /// Binds of the same targets the open pass went on over with a barrier waiting.
     pub merged: usize,
+    /// Passes that were not opened.
+    pub skipped: usize,
 }
 
 struct Rec {
@@ -214,7 +219,7 @@ pub fn record_lists(lists: &[&[Command]], rules: Rules, lap: usize) -> Live {
             steps
         })
         .collect();
-    let mut all = Live { issued: Issued { items: Vec::new() }, calls: Vec::new(), batches: 0, clamped: HashMap::new(), epochs: 0, pass_of: HashMap::new(), merged: 0 };
+    let mut all = Live { issued: Issued { items: Vec::new() }, calls: Vec::new(), batches: 0, clamped: HashMap::new(), epochs: 0, pass_of: HashMap::new(), merged: 0, skipped: 0 };
     let mut passes = 0;
     let layouts = crate::target_layout::LayoutMap::default();
     crate::target_layout::with_local_layouts(layouts, || {
@@ -231,6 +236,7 @@ pub fn record_lists(lists: &[&[Command]], rules: Rules, lap: usize) -> Live {
             all.batches += one.batches;
             all.epochs = all.epochs.max(one.epochs);
             all.merged += one.merged;
+            all.skipped += one.skipped;
             all.pass_of.extend(one.pass_of.iter().map(|(&at, &pass)| (at + from, pass + passes)));
             passes += list.len() + 1;
             from += list.len();
@@ -273,7 +279,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
     let (mut deferred, mut run) = (Vec::<Barrier>::new(), Vec::<usize>::new());
     let (mut skip, mut early_clamps) = (Vec::<usize>::new(), Vec::<usize>::new());
     let (mut drew, mut epochs) = (false, 0);
-    let (mut pass_of, mut merged) = (HashMap::new(), 0);
+    let (mut pass_of, mut merged, mut skipped) = (HashMap::new(), 0, 0);
     for (index, command) in commands.iter().enumerate() {
         clamp.note_work_upto(commands, index);
         epochs = epochs.max(r.ledger.len());
@@ -357,6 +363,11 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
                 (reopen, drew) = (None, false);
                 if r.pass {
                     r.end(&mut deferred);
+                }
+                if rules.lean && pass_lean::empty(commands, index, on) && pass_lean::filled(command, crate::target_layout::get) {
+                    (last_begin, skipped) = (None, skipped + 1);
+                    skip.clear();
+                    continue;
                 }
                 let (opens, color_from, depth_from) = crate::stream_opt::begin_target_barriers(color, *depth);
                 let fused = crate::stream_opt::plan_fused_clears(
@@ -485,7 +496,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
     let (items, calls) = (r.items, r.calls);
     drop(clamp);
     let clamped = (0..commands.len()).filter_map(|i| plan.redirect(i).map(|r| (i, CLAMP + r.batch))).collect();
-    Live { issued: Issued { items }, calls, batches: plan.batches.len(), clamped, epochs, pass_of, merged }
+    Live { issued: Issued { items }, calls, batches: plan.batches.len(), clamped, epochs, pass_of, merged, skipped }
 }
 
 /// The title's barriers alone. Ones with nothing recorded between them are one batch, as the

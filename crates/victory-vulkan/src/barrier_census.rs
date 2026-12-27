@@ -70,6 +70,8 @@ static NULL_HELD: AtomicU64 = AtomicU64::new(0);
 static R2R_DROPPED: AtomicU64 = AtomicU64::new(0);
 static SAME_TARGET_MERGED: AtomicU64 = AtomicU64::new(0);
 static SAME_TARGET_HELD: AtomicU64 = AtomicU64::new(0);
+static EMPTY_SEEN: AtomicU64 = AtomicU64::new(0);
+static EMPTY_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static IMG_OTHER: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static FRAME_NOW: AtomicU64 = AtomicU64::new(0);
@@ -226,6 +228,12 @@ pub fn note_same_target_merged(held: bool) {
     SAME_TARGET_HELD.fetch_add(u64::from(held), Relaxed);
 }
 
+/// Counts a pass nothing is recorded in; `skipped`: it was not opened (`VICTORY_PASS_SKIP_EMPTY`).
+pub fn note_empty_pass(skipped: bool) {
+    EMPTY_SEEN.fetch_add(1, Relaxed);
+    EMPTY_SKIPPED.fetch_add(u64::from(skipped), Relaxed);
+}
+
 /// The counters as `(name, value)` fields of the stats file.
 pub fn fields() -> Vec<(String, u64)> {
     let mut out: Vec<(String, u64)> = [
@@ -247,6 +255,8 @@ pub fn fields() -> Vec<(String, u64)> {
         ("barrier_r2r_dropped", &R2R_DROPPED),
         ("barrier_same_target_merged", &SAME_TARGET_MERGED),
         ("barrier_same_target_merged_held", &SAME_TARGET_HELD),
+        ("barrier_empty_pass_seen", &EMPTY_SEEN),
+        ("barrier_empty_pass_skipped", &EMPTY_SKIPPED),
         ("barrier_image_other", &IMG_OTHER),
         ("barrier_clamp_pre_full", &CLAMP_PRE_FULL),
         ("barrier_clamp_pre_scoped", &CLAMP_PRE_SCOPED),

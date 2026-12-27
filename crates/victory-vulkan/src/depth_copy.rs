@@ -265,15 +265,16 @@ pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
         trace,
     );
     commands.barrier(&plan.before);
+    let dst_layout = crate::command::attach_general::driver_layout(plan.dst_layout);
     // The triangle overwrites every pixel of the render area (`ALWAYS`, no discard): no depth to load.
     let depth_att = vk::RenderingAttachmentInfo::default()
         .image_view(copy.dst_view)
-        .image_layout(plan.dst_layout)
+        .image_layout(dst_layout)
         .load_op(vk::AttachmentLoadOp::DONT_CARE)
         .store_op(vk::AttachmentStoreOp::STORE);
     let stencil_att = vk::RenderingAttachmentInfo::default()
         .image_view(copy.dst_view)
-        .image_layout(plan.dst_layout)
+        .image_layout(dst_layout)
         .load_op(plan.stencil_load)
         .store_op(vk::AttachmentStoreOp::STORE)
         .clear_value(vk::ClearValue {

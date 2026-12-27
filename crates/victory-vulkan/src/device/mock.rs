@@ -191,6 +191,19 @@ mod stubs {
         log(cb, format!("vkCmdClearColorImage {image:?} {layout:?} {color:?} {r}"));
     }
 
+    unsafe extern "system" fn clear_attachments(
+        cb: vk::CommandBuffer,
+        n: u32,
+        a: *const vk::ClearAttachment,
+        rects: u32,
+        r: *const vk::ClearRect,
+    ) {
+        // SAFETY: the recorder's lists, as long as it says. The clear value is a union: its words.
+        let (a, r) = unsafe { (std::slice::from_raw_parts(a, n as usize), list(r, rects)) };
+        let a: Vec<_> = a.iter().map(|a| (a.aspect_mask, a.color_attachment, unsafe { a.clear_value.color.uint32 })).collect();
+        log(cb, format!("vkCmdClearAttachments {a:?} {r}"));
+    }
+
     unsafe extern "system" fn begin_conditional(cb: vk::CommandBuffer, b: *const vk::ConditionalRenderingBeginInfoEXT<'_>) {
         log(cb, format!("vkCmdBeginConditionalRenderingEXT {:?}", unsafe { *b }));
     }
@@ -250,6 +263,7 @@ mod stubs {
             "vkCmdBindDescriptorSets" => sets as *const c_void,
             "vkCmdCopyBuffer" => copy_buffer as *const c_void,
             "vkCmdClearColorImage" => clear_color as *const c_void,
+            "vkCmdClearAttachments" => clear_attachments as *const c_void,
             "vkCmdBeginConditionalRenderingEXT" => begin_conditional as *const c_void,
             "vkBeginCommandBuffer" => begin as *const c_void,
             "vkEndCommandBuffer" => end as *const c_void,

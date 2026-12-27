@@ -31,7 +31,8 @@ pub(crate) use command::name_of;
 use command::should_log_push_descriptor_with;
 mod begin_target;
 pub(crate) use begin_target::record_begin_target;
-use begin_target::{default_depth_clear, dispatch_reopen_enabled, pass_depth_compare, push_close, record_begin_target_prepared};
+pub(crate) use begin_target::dispatch_reopen_enabled;
+use begin_target::{default_depth_clear, pass_depth_compare, push_close, record_begin_target_prepared};
 mod plan;
 mod edit;
 mod index;
@@ -656,6 +657,7 @@ impl Stream {
         let skip_noop_close = crate::title_barrier::skip_noop_close_enabled();
         let merge_same_target = draw_limit.is_none()
             && crate::stream_opt::pass_merge::merge_same_target_enabled();
+        let skip_empty = crate::stream_opt::pass_lean::enabled();
         let merge_held = crate::stream_opt::pass_merge::merge_held_enabled();
         let mut merge_skip_begin: Option<usize> = None;
         // What is ordered already (`VICTORY_BARRIER_LEDGER`). Told of every barrier and every piece of
@@ -1130,6 +1132,25 @@ impl Stream {
                 }
                 if !deferred_pass_barriers.is_empty() {
                     pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
+                }
+                // `VICTORY_PASS_SKIP_EMPTY`: a pass nothing is recorded in is not opened.
+                if crate::stream_opt::pass_lean::empty(&self.commands, command_index, crate::bisect::enabled)
+                    && crate::stream_opt::pass_lean::filled(command, crate::target_layout::get)
+                {
+                    crate::barrier_census::note_empty_pass(skip_empty);
+                    if skip_empty && let Command::BeginTarget { extent, .. } = command {
+                        last_begin = None;
+                        skipped_clears.clear();
+                        skip_cursor = 0;
+                        let verdict = trail.begin((extent.width, extent.height));
+                        last_viewport = last_viewport.filter(|_| verdict.viewport);
+                        last_scissor = last_scissor.filter(|_| verdict.scissor);
+                        // As the pass would: a later bind of no pipeline does not undo this one.
+                        for again in [held.take(), held_sets.take()].into_iter().flatten() {
+                            again.record_with_desc_state(commands, &mut desc_state)?;
+                        }
+                        continue;
+                    }
                 }
                 flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
                 // Only an `UNDEFINED` depth clear reads it: a pass with no depth is not scanned.

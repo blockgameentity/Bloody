@@ -154,7 +154,7 @@ impl CommandBuffer<'_> {
             .map(|(index, (view, load))| {
                 attachment_with(
                     *view,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    super::attach_general::driver_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
                     clears.get(index).copied().unwrap_or_default(),
                     *load,
                 )
@@ -164,7 +164,7 @@ impl CommandBuffer<'_> {
         let depth_attachment = depth.map(|(view, depth_load, _)| {
             attachment_with(
                 view,
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                super::attach_general::driver_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
                 depth_clear,
                 depth_load,
             )
@@ -173,7 +173,7 @@ impl CommandBuffer<'_> {
             stencil_load.map(|load| {
                 attachment_with(
                     view,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    super::attach_general::driver_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
                     depth_clear,
                     load,
                 )
