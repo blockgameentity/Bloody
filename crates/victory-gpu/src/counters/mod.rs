@@ -410,6 +410,7 @@ pub fn fields() -> Vec<(String, u64)> {
         out.push((format!("srv_swizzle.{name}"), n));
     }
     out.extend(crate::target::tex_modes::counts());
+    out.extend(crate::target::depth_twin_fields());
     memory::fields(&mut out);
     crate::descriptor::view_fields(&mut out);
     crate::pipeline::shader_borrow::fields(&mut out);

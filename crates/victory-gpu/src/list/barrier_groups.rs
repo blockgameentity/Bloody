@@ -277,7 +277,9 @@ pub(crate) unsafe fn collect_depth_twin_uav_ends(
 /// UAV writes just ended at a barrier.
 pub(crate) fn sync_depth_uav_twins(this: This, resources: &[(This, u8)], via: &'static str) {
     for &(resource, planes) in resources {
-        for copy in crate::target::depth_uav_twin_copy(resource, planes) {
+        let copies = crate::target::depth_uav_twin_copy(resource, planes);
+        crate::target::note_depth_twin_copies(&copies);
+        for copy in copies {
         {
             static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

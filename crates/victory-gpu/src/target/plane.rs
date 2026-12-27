@@ -81,6 +81,9 @@ impl super::Target {
             || [&self.depth_uav_twin, &self.stencil_uav_twin].into_iter().flatten().any(|t| {
                 t.storage_float_view.raw() == view_raw
                     || t.storage_uint_view.raw() == view_raw
+                    || t.array_storage_views
+                        .as_ref()
+                        .is_some_and(|(f, u)| f.raw() == view_raw || u.raw() == view_raw)
                     || t.sampled.iter().any(|(_, v)| v.raw() == view_raw)
             })
     }
