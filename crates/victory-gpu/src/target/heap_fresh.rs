@@ -7,7 +7,7 @@
 //!
 //! The thread `heap-fresh` looks at the marks ten times a second: those of placed textures with a slot in the heap whose memory was quiet for
 //! [`QUIET_MS`] (or written for `MAX_DEFER_MS`) are compared with their memory and, when it differs, made again as before a bake
-//! ([`super::freshen`]): in place when that is possible (the slots stand), else given up and stamped again. An image the GPU wrote or copied
+//! ([`super::freshen`]): in place when that is possible (the slots stand), else as a new image, made before the slots are stamped again. An image the GPU wrote or copied
 //! into is left alone, and so is one whose memory is not mapped now. At most [`PASS_BYTES`] a pass, last written first.
 //!
 //! `VICTORY_HEAP_FRESH=0` = the old behaviour. Counters `heap_fresh.*`: `same`, `remade`, `gone`, `kept` (GPU contents), `unmapped`,
@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use rustc_hash::FxHashMap;
 
-use super::freshen::{Fresh, freshen};
+use super::freshen::{Fresh, freshen_with};
 use super::{dirty, made};
 
 const EVERY: Duration = Duration::from_millis(100);
@@ -51,7 +51,7 @@ pub(crate) fn start() {
             loop {
                 std::thread::sleep(EVERY);
                 if crate::record::shared().is_some() {
-                    pass(&mut looked, dirty::now_ms(), PASS_BYTES, |key| freshen(key, true, &mut 0).0);
+                    pass(&mut looked, dirty::now_ms(), PASS_BYTES, again);
                 }
             }
         };
@@ -59,6 +59,11 @@ pub(crate) fn start() {
             tracing::warn!(%why, "no heap-fresh thread: a heap texture written late keeps its old image");
         }
     });
+}
+
+/// Nothing reads these images for the last time, as before a bake, but they may be on screen.
+fn again(key: usize) -> Fresh {
+    freshen_with(key, &mut 0, crate::pipeline::vulkan::remake_placed_shown).0
 }
 
 /// The marks that need no second look, by the number of the mark: a new write is a new mark.

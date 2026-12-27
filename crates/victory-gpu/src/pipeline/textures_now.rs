@@ -8,6 +8,12 @@ use crate::resource::ResourceDesc;
 /// Gives up the placed image at `addr`: its slots, its record (if still the one `seen`) and, when it
 /// is known to show old bytes, its place in the physical cache. The next make fills a new image.
 pub(super) fn give_up_image(addr: u64, seen: Option<u64>) {
+    drop_image(addr, seen);
+    crate::target::reopen_dead::reopen(&[addr as usize]);
+}
+
+/// [`give_up_image`] but for the heap's descriptors, which go on naming the old image (it lives `remap::MARGIN` submissions).
+fn drop_image(addr: u64, seen: Option<u64>) {
     placed_volatile::unshare_rewritten(addr);
     placed_volatile::forget(addr, seen);
     if let Some(m) = placed_slots(addr).write().as_mut() {
@@ -15,7 +21,6 @@ pub(super) fn give_up_image(addr: u64, seen: Option<u64>) {
     }
     crate::hazard::retiring(addr as usize, crate::hazard::Reason::Stale);
     crate::target::retire(addr as usize);
-    crate::target::reopen_dead::reopen(&[addr as usize]);
 }
 
 /// `view` (makes or finds the image of the placed texture at `addr`; sets its argument when it filled
@@ -62,6 +67,20 @@ pub(super) fn placed_slot_now(addr: u64, desc: &ResourceDesc, first: u32, plane:
 
 /// Writes the placed image at `addr` again from its memory, in place; `false`: it could not and the image is given up.
 pub(crate) fn remake_placed_now(addr: u64, desc: &ResourceDesc) -> bool {
+    remake_or(addr, desc, |seen| give_up_image(addr, seen))
+}
+
+/// [`remake_placed_now`] for a texture that is on screen: when its image is given up the new one is made before the heap's descriptors are
+/// opened again. A descriptor stamped without an image shows the stand-in until a worker has made it.
+pub(crate) fn remake_placed_shown(addr: u64, desc: &ResourceDesc) -> bool {
+    remake_or(addr, desc, |seen| {
+        drop_image(addr, seen);
+        crate::list::heap_owners::make_views(addr);
+        crate::target::reopen_dead::reopen(&[addr as usize]);
+    })
+}
+
+fn remake_or(addr: u64, desc: &ResourceDesc, give_up: impl FnOnce(Option<u64>)) -> bool {
     let key = addr as usize;
     let before = placed_volatile::before(addr, desc);
     crate::target::mark_remake_pending(key);
@@ -81,7 +100,7 @@ pub(crate) fn remake_placed_now(addr: u64, desc: &ResourceDesc) -> bool {
         crate::target::gpu_detile::wait_if_pending_owner(key);
         return true;
     }
-    give_up_image(addr, before.seen);
+    give_up(before.seen);
     false
 }
 

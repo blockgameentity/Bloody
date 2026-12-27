@@ -58,6 +58,40 @@ pub(crate) fn has(tex_addr: u64) -> bool {
     OWNER_LOCK.lock(shard_of_bucket(bucket(tex_addr))).as_ref().is_some_and(|m| m.contains_key(&tex_addr))
 }
 
+/// Makes the images and sampled slots the heap's descriptors of the texture at `tex_addr` ask for, so that stamping those again finds them.
+pub(crate) fn make_views(tex_addr: u64) {
+    for (desc, first, plane, format, shape) in views(tex_addr) {
+        crate::pipeline::vulkan::bind_placed_texture(tex_addr, &desc, first, plane, format, shape);
+    }
+}
+
+type Wanted = (crate::resource::ResourceDesc, u32, crate::target::Plane, u32, victory_vulkan::view_shape::ViewShape);
+
+/// What those descriptors show of it, each once, as a stamp reads it (`stamp`, `View::Placed`).
+fn views(tex_addr: u64) -> Vec<Wanted> {
+    let slots = OWNER_LOCK.lock(shard_of_bucket(bucket(tex_addr))).as_ref().and_then(|m| m.get(&tex_addr).cloned()).unwrap_or_default();
+    let mut out: Vec<Wanted> = Vec::new();
+    for slot in slots.into_iter().filter(|&s| super::tex_lazy::slot_readable(s)) {
+        let Some(crate::descriptor::View::Placed(false, res, view)) = crate::descriptor::record_at(slot).and_then(crate::descriptor::view_of_record) else {
+            continue;
+        };
+        // The title may have put another texture there since.
+        if u64::from(view[10]) | u64::from(view[11]) << 32 != tex_addr {
+            continue;
+        }
+        let desc = crate::resource::ResourceDesc::from_words(res);
+        if desc.vulkan_image().is_err() {
+            continue;
+        }
+        let shape = super::stamp::resolved_shape(false, Some(&view[..]), Some(&desc));
+        let want = (desc, crate::resource::first_mip(&view), crate::target::Plane::from_dxgi(view[0]), view[0], shape);
+        if !out.contains(&want) {
+            out.push(want);
+        }
+    }
+    out
+}
+
 /// The slots stamped for the texture at `tex_addr`, forgotten (a new stamp notes them again).
 pub(crate) fn take(tex_addr: u64) -> Vec<u64> {
     let b = bucket(tex_addr);
@@ -86,6 +120,30 @@ mod tests {
     fn shards_are_cache_line_aligned() {
         assert_eq!(std::mem::align_of::<OwnerShard>(), 64);
         assert_eq!(std::mem::size_of::<OwnerShard>() % 64, 0);
+    }
+
+    #[test]
+    fn the_views_of_a_texture_are_those_its_descriptors_hold_now() {
+        use crate::descriptor::{View, test_record};
+        let _serial = crate::test_serial::lock();
+        let tex = 0x7_3000_0000u64;
+        let mem = vec![[0u64; 4]; 5];
+        let at = |i: u64| ((mem.as_ptr() as u64 + 31) & !31) + i * 32;
+        // SAFETY: `ResourceDesc` is `#[repr(C)]` and 56 bytes (`[u32; 14]`).
+        let res: [u32; 14] = unsafe { std::mem::transmute(crate::resource::ResourceDesc::sampled(28, 64, 64).with_mips_and_flags(7, 0)) };
+        let view = |addr: u64, first: u32| {
+            let mut v = [0u32; 16];
+            (v[0], v[1], v[2], v[4], v[5]) = (28, 4, 0x1688, first, u32::MAX);
+            (v[10], v[11]) = (addr as u32, (addr >> 32) as u32);
+            View::Placed(false, res, v)
+        };
+        for (i, v) in [view(tex, 0), view(tex, 2), view(tex, 2), view(tex + 0x10000, 0)].into_iter().enumerate() {
+            test_record(at(i as u64), v);
+            note(at(i as u64), tex);
+        }
+        assert_eq!(views(tex).iter().map(|v| v.1).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(take(tex).len(), 4, "they stay noted until they are taken");
+        assert!(views(tex).is_empty());
     }
 
     #[test]

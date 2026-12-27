@@ -834,7 +834,7 @@ pub(crate) fn sets_command() -> Option<Command> {
     sets_command_at(victory_vulkan::pipeline::last_parameters_offset())
 }
 
-pub(crate) use super::textures::now::remake_placed_now;
+pub(crate) use super::textures::now::{remake_placed_now, remake_placed_shown};
 #[cfg(test)]
 pub(crate) use super::storage_textures::{test_seed_storage_placed_slot, test_seed_storage_slot};
 #[cfg(test)]
