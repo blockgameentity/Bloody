@@ -68,8 +68,9 @@ pub(super) fn resolve(record: [u32; 3]) -> Option<(u64, u64)> {
             return (e.len != 0).then_some((e.host, e.len));
         }
         let found = look_up(record);
-        // A shape that is not there yet may come.
-        if found.is_some() || kind0 {
+        // A shape that is not there yet may come; one that names no bytes (an image) stays as it is, and was looked up under the lock at every
+        // flush until `VICTORY_TRACE_ONCE`.
+        if found.is_some() || kind0 || super::stamp_trace::once() && crate::descriptor::view_of_record(record).is_some() {
             let (host, len) = found.unwrap_or_default();
             *e = Entry { index, generation, frees, host, len };
         }

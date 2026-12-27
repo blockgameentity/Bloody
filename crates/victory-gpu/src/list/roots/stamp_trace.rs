@@ -15,8 +15,15 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[path = "trace_pending.rs"]
 mod trace_pending;
+#[path = "trace_once.rs"]
+mod trace_once;
 #[path = "trace_tables.rs"]
 mod trace_tables;
+
+/// Whether a table is looked at once a recording (`VICTORY_TRACE_ONCE`).
+pub(super) fn once() -> bool {
+    trace_once::enabled()
+}
 
 use trace_pending::{PENDING, Sample, Slice, take};
 pub(crate) use trace_pending::locked;
@@ -103,13 +110,16 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
         let Some(found) = crate::indirect_audit::matching_compute(id, &filter.kernels, filter.trace) else { return };
         found
     };
-    // The words below are the stamps'.
-    crate::list::stamp_late::settle(crate::list::stamp_late::Why::Trace);
+    // The words below are the stamps'. With `once` they are waited for only where a table is looked at.
+    let mut unsettled = filter.watched && once();
+    if !unsettled {
+        crate::list::stamp_late::settle(crate::list::stamp_late::Why::Trace);
+    }
     let w = which(compute);
-    let Some((roots, mask, offset)) = with_list(id, |lists| {
+    let Some((roots, mask, offset, recording)) = with_list(id, |lists| {
         lists
             .get(&id)
-            .map(|e| (super::collect_roots_masked(&e.roots[w], e.addr_mask[w]), e.table_mask[w], e.meta.offset(w)))
+            .map(|e| (super::collect_roots_masked(&e.roots[w], e.addr_mask[w]), e.table_mask[w], e.meta.offset(w), e.meta.history.recording()))
     }) else {
         return;
     };
@@ -118,7 +128,9 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
     let watch = counters::watching();
     let resolve = if filter.watched && trace_memo::enabled() { trace_memo::resolve } else { trace_memo::look_up };
     let most = if filter.watched { watch.most() } else { filter.bytes };
-    let by_table = filter.watched && trace_tables::enabled();
+    // A sample needs a slice, and the list hands in those of its history.
+    let once = (unsettled && slice.is_some()).then_some(recording);
+    let by_table = filter.watched && once.is_none() && trace_tables::enabled();
     trace_pending::gather(slice, |new| {
         for (root, base) in roots {
             if base < 0x10000 {
@@ -134,6 +146,17 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
                 }
                 continue;
             }
+            let look = match once {
+                Some(recording) => match trace_once::due(id, recording, base, watch.names()) {
+                    Some(look) => Some(look),
+                    None => continue,
+                },
+                None => None,
+            };
+            if std::mem::take(&mut unsettled) {
+                crate::list::stamp_late::settle(crate::list::stamp_late::Why::Trace);
+            }
+            let mut open = false;
             let Some(max) = crate::list::table_cache::max_slots_at(base) else {
                 continue;
             };
@@ -150,9 +173,11 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
                 // A partial stamp cannot pass the size check in replace().
                 let size = u64::from(words[3]);
                 if !filter.trace && if filter.watched { size == 0 || size > most } else { size != filter.bytes } {
+                    open |= look.is_some() && size == 0 && trace_once::open([words[0], words[1], words[2]], size, |at, len| watch.holds(at, len));
                     continue;
                 }
                 let Some((host, len)) = resolve([words[0], words[1], words[2]]) else {
+                    open |= look.is_some() && trace_once::open([words[0], words[1], words[2]], size, |_, _| false);
                     continue;
                 };
                 let wanted = if filter.watched { watch.holds(host, len) } else { len == filter.bytes };
@@ -183,6 +208,9 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
                     stamped == current
                 );
             }
+            if let Some(look) = look.filter(|_| !open) {
+                trace_once::done(look);
+            }
         }
     });
 }
@@ -194,7 +222,7 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
     for (n, v) in trace_pending::counts().into_iter().chain([("cut", CUT.load(Relaxed)), ("raw_root", RAW_ROOT.load(Relaxed))]) {
         out.push((format!("vram_shadow.trace.{n}"), v));
     }
-    for (n, v) in trace_tables::counts() {
+    for (n, v) in trace_tables::counts().into_iter().chain(trace_once::counts()) {
         out.push((format!("vram_shadow.trace.{n}"), v));
     }
 }
@@ -210,7 +238,7 @@ pub(crate) fn before_submit(slices: &[Slice], args: impl Fn(u64, u64) -> bool) -
     let samples: Vec<Sample> = samples.into_iter().map(|(_, s)| s).collect();
     let issuing = crate::phys::vram_shadow::seal::enter(|start, end| args(start, end) || samples.iter().chain(roots.iter().map(|(_, s)| s)).any(|s| start < s.host + s.len && s.host < end));
     repair_roots(&roots);
-    for s in samples {
+    for mut s in samples {
         // Avoid the cross-process read syscall on every steady-state bind.
         // A live small shadow must actually have moved since recording.
         if !filter.trace
@@ -225,6 +253,10 @@ pub(crate) fn before_submit(slices: &[Slice], args: impl Fn(u64, u64) -> bool) -
         let stamp = crate::host_os::read_own_memory(s.at, &mut bytes)
             .then(|| decode(&bytes, s.record))
             .flatten();
+        if filter.watched && once() && let Some(stamp) = stamp {
+            // Another list's bind may have stamped the slot again since the one look.
+            s.stamped = stamp;
+        }
         let current = crate::resource::device_address_for(s.host, s.len);
         let shadow = crate::phys::vram_shadow::serves(s.host, s.len);
         let repaired = filter.repair

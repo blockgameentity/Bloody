@@ -294,7 +294,7 @@ fn span(addr: u64, desc: &ResourceDesc) -> Option<std::borrow::Cow<'static, [u8]
     if desc.gpu_writable() {
         return None;
     }
-    let len = crate::resource::texture_layout(desc)?.size;
+    let len = crate::resource::texture_layout_size(desc)?;
     if len == 0 || len > limit() {
         return None;
     }
@@ -310,7 +310,7 @@ fn span(addr: u64, desc: &ResourceDesc) -> Option<std::borrow::Cow<'static, [u8]
 /// Whether a placed texture is one this module checks once a frame (so a cache
 /// that skips its stamp must not skip that check).
 pub(crate) fn checked(addr: u64, desc: &ResourceDesc) -> bool {
-    !desc.gpu_writable() && crate::resource::texture_layout(desc).is_some_and(|l| l.size != 0 && l.size <= limit()) && addr != 0
+    addr != 0 && !desc.gpu_writable() && crate::resource::texture_layout_size(desc).is_some_and(|size| size != 0 && size <= limit())
 }
 
 fn hash(bytes: &[u8]) -> u64 {

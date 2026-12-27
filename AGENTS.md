@@ -461,6 +461,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   all new. Read `vram_shadow.trace.tables_{hit,miss}`: under half hits = not worth it. `CANDS_EXPIRE=home` arms nothing and does not need it.
   **`VICTORY_TABLE_FILL_AHEAD` (default on since 2026-12-26, `=0` = old; runtime, no warm, flippable, a prefetch only, never loaded):** the table fill hook asks for the line of the title's next table, which lies below
   this one by its size (`+0x4d9d9a0`); the size is guessed from the layout before. Read `table_fill.ahead_{hit,miss}` (few hits = no use) and `perf crit job hook table_fill`. At most ~0.1 ms a frame. `list/table_fill_ahead.rs`.
+  `VICTORY_TRACE_ONCE=1` (2026-12-27, **off**, runtime, no warm, never loaded): the armed trace looks at a bound table once a recording, not at each dispatch that keeps it. Bench beside streaming, a dispatch: one table kept 1,077 -> 816 ns, four kept 2,531 -> 916.
+  Read `vram_shadow.trace.{once_skipped,once_looked}`. `list/roots/trace_once.rs`.
+  **`VICTORY_LAYOUT_CACHE_FAST` (2026-12-27, default on, `=0` = old; runtime, no warm, never loaded):** the size and layout of a texture description come from 64 shards, not from one map behind one lock (7.7 to 8.2M look-ups a run, 607 -> 42 ns each with five
+  threads). Read `layout_cache.{hit,miss}`. `resource/layout_cache.rs`.
   `VICTORY_TRACE_MEMO` (default on, runtime, no warm, CPU-proved only; `=0` = old): the armed trace remembers what a record names instead of locking the view table twice a slot (bench, five threads: 13 -> 1.2 us a dispatch).
   **`VICTORY_SHADOW_SKIP_TILED=1` (2026-12-26, off, runtime, no warm, CPU-proved only, never loaded): a small range that VRAM tiles already serve gets no shadow.** The shadow of a 1 KiB luminance histogram took
   its page off the tiles, and through shared edge pages five 245 KB work queues of the lens flares went to system memory: `f24fe5c6` CS_ResetWorkQueue ~18 -> ~145 us in every 16:9 run since w279 (the marks charge it to
