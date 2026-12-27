@@ -14,6 +14,7 @@
 //!   `VICTORY_DROP_HEADROOM_MIB` (6144) free, or (when `VICTORY_DROP_HOST_AVAIL_MIB`
 //!   is non-zero) while the host's `MemAvailable` is below that threshold, so an
 //!   unpressed run keeps its cache.
+//!   `VICTORY_DROP_SKIPPED=1` (off) remembers what was kept and drops it when memory gets short (`skipped.rs`).
 //! * [`drop_file_later`]: [`drop_file`] of a file the caller is done with. `VICTORY_DROP_BATCH=1` (off) hands it,
 //!   and every [`drop_range_pressed`], to one `cache-drop` thread that merges and advises them (`batch.rs`).
 //! * [`start_writeback_range`]: initiates async writeback (`sync_file_range`) for a
@@ -30,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 mod batch;
+mod skipped;
 
 static DROPS: AtomicU64 = AtomicU64::new(0);
 static DROP_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -301,6 +303,13 @@ pub fn should_drop_pressed(
         || (host_below > 0 && host_avail.is_some_and(|a| a < host_below))
 }
 
+/// Whether memory is short now, by the limits [`drop_range_pressed`] goes by.
+fn pressed_now() -> bool {
+    let host_below = host_avail_below();
+    let host_avail = if host_below > 0 { host_avail_cached() } else { None };
+    should_drop_pressed(headroom_cached(), pressed_below(), host_avail, host_below)
+}
+
 /// Initiates non-blocking async writeback of `[offset, offset + len)` so a later
 /// [`drop_range`] can actually free dirty write-once trace pages.
 pub fn start_writeback_range(file: &std::fs::File, offset: u64, len: u64) {
@@ -365,9 +374,7 @@ pub fn drop_range_pressed(file: &std::fs::File, offset: u64, len: u64) {
     if !enabled() {
         return;
     }
-    let host_below = host_avail_below();
-    let host_avail = if host_below > 0 { host_avail_cached() } else { None };
-    if should_drop_pressed(headroom_cached(), pressed_below(), host_avail, host_below) {
+    if pressed_now() {
         match batch::queue() {
             Some(q) => {
                 q.offer(offset, len, || file.try_clone());
@@ -376,6 +383,9 @@ pub fn drop_range_pressed(file: &std::fs::File, offset: u64, len: u64) {
         }
     } else {
         PRESSED_SKIPS.fetch_add(1, Relaxed);
+        if let Some(book) = skipped::book() {
+            book.note(file, offset, len);
+        }
     }
 }
 
@@ -417,6 +427,7 @@ pub fn fields() -> Vec<(String, u64)> {
         ("pagecache.reclaim_fails".to_owned(), RECLAIM_FAILS.load(Relaxed)),
     ];
     batch::fields(&mut out);
+    skipped::fields(&mut out);
     if let Some(m) = memcg() {
         let h = if m.max == u64::MAX { 0 } else { m.headroom() };
         for (k, v) in [
