@@ -389,8 +389,10 @@ pub(super) fn storage_view_for_depth(
         let installed = slot.is_none();
         let twin = match slot {
             Some(existing) => {
-                if existing.array_storage_views.is_none() {
-                    existing.array_storage_views = candidate.array_storage_views;
+                // Another thread's twin won: views of its own image, as the candidate's image goes with the candidate.
+                if needs_extra_array_view(kind, twin_desc.layers) && existing.array_storage_views.is_none() {
+                    existing.array_storage_views =
+                        ImageView::depth_twin_array_storage_views(device, &existing.image, existing.mode).ok();
                 }
                 existing
             }
